@@ -357,7 +357,7 @@ export const en = {
       sort: { name: 'Name (A-Z)', value: 'Estimated value', cashflow: 'Monthly cash flow', rent: 'Monthly rent' },
       filters: { all: 'All' },
       occupancy: { occupied: 'Occupied', vacant: 'Vacant', 'tenant-to-be-confirmed': 'Tenant pending' },
-      metrics: { value: 'Est. value', rent: 'Monthly rent', cashflow: 'Net cash flow', ltv: 'LTV', equity: 'Equity' },
+      metrics: { value: 'Est. value', rent: 'Monthly rent', cashflow: 'Net cash flow before tax', ltv: 'LTV', equity: 'Equity' },
       open: 'Open property',
       openDetails: 'View details',
       backToList: 'Back to properties',
