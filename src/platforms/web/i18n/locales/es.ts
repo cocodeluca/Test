@@ -357,7 +357,7 @@ export const es = {
       sort: { name: 'Nombre (A-Z)', value: 'Valor estimado', cashflow: 'Flujo de caja mensual', rent: 'Alquiler mensual' },
       filters: { all: 'Todas' },
       occupancy: { occupied: 'Ocupada', vacant: 'Vacante', 'tenant-to-be-confirmed': 'Inquilino pendiente' },
-      metrics: { value: 'Valor estimado', rent: 'Alquiler mensual', cashflow: 'Flujo neto', ltv: 'LTV', equity: 'Capital propio' },
+      metrics: { value: 'Valor estimado', rent: 'Alquiler mensual', cashflow: 'Flujo neto antes de impuestos', ltv: 'LTV', equity: 'Capital propio' },
       open: 'Abrir propiedad',
       openDetails: 'Ver detalles',
       backToList: 'Volver a propiedades',
@@ -503,7 +503,7 @@ export const es = {
       city: 'Ciudad',
       country: 'Pais',
       countryOptions: {
-        spain: 'Espana',
+        spain: 'España',
         argentina: 'Argentina',
         portugal: 'Portugal',
         other: 'Otro',
