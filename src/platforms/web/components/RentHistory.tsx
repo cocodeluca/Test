@@ -32,7 +32,7 @@ export const RentHistory: React.FC<{
   }, [payments, property, receivables]);
 
   if (views.length === 0) {
-    return <p className={`mt-3 text-xs leading-5 ${appTextMutedClass}`}>Set a rent due day to begin the monthly rent history.</p>;
+    return <p className={`mt-3 text-xs leading-5 ${appTextMutedClass}`}>{settings.language === 'es' ? 'Configura el día de vencimiento del alquiler para iniciar el historial mensual.' : 'Set a rent due day to begin the monthly rent history.'}</p>;
   }
 
   return <div className="mt-3">
