@@ -302,8 +302,7 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
     activeLease?.lateFeeCurrency ?? safeProperty.lateFeeCurrency ?? rentCurrency;
   const mortgageDisplayCurrency = safeMortgage?.currency ?? operatingCurrency;
   const totalCost = safeProperty.totalInitialInvestment || safeProperty.totalPurchaseCost;
-  const ownMoney =
-    safeProperty.totalCashInvestedForPurchase || safeProperty.cashInvested || details.investedCapital;
+  const ownMoney = details.ownCapitalInvested.total ?? details.investedCapital;
   const setupCosts = Math.max(
     totalCost - convertCurrency(safeProperty.purchasePrice, purchasePriceCurrency, operatingCurrency),
     0
@@ -321,6 +320,8 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
       reportingCurrency: settings.currency,
       rateOverrides: fxRates,
     });
+  const formatReturnPercentage = (value: number, denominator: number) =>
+    denominator > 0 ? formatPercentage(value) : '—';
   const formatPerSquareMeterAmount = (
     value: number,
     sourceCurrency: typeof propertyValueCurrency = propertyValueCurrency
@@ -877,13 +878,13 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
     },
     {
       label: t('properties.labels.netYield'),
-      value: formatPercentage(details.netYield),
+      value: formatReturnPercentage(details.netYield, safeProperty.currentEstimatedValue),
       icon: CircleDollarSign,
       tone: 'success',
     },
     {
       label: 'ROCE',
-      value: formatPercentage(details.roce),
+      value: formatReturnPercentage(details.roce, details.investedCapital),
       icon: TrendingUp,
       tone: 'info',
     },
@@ -991,8 +992,8 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
       valueClass: appTextStrongClass,
     },
     {
-      label: t('properties.labels.ownMoney'),
-      value: formatValuationAmount(ownMoney),
+      label: t('properties.labels.ownCapitalInvested'),
+      value: formatOperatingAmount(ownMoney),
       valueClass: appTextStrongClass,
     },
     {
@@ -1020,19 +1021,19 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
   const returnMetricRows = [
     {
       label: t('properties.labels.grossYield'),
-      value: formatPercentage(details.grossYield),
+      value: formatReturnPercentage(details.grossYield, safeProperty.currentEstimatedValue),
       icon: Coins,
       valueClass: appTextStrongClass,
     },
     {
       label: t('properties.labels.netYield'),
-      value: formatPercentage(details.netYield),
+      value: formatReturnPercentage(details.netYield, safeProperty.currentEstimatedValue),
       icon: CircleDollarSign,
       valueClass: successValueClass,
     },
     {
       label: 'ROCE',
-      value: formatPercentage(details.roce),
+      value: formatReturnPercentage(details.roce, details.investedCapital),
       icon: TrendingUp,
       valueClass: accentValueClass,
     },
@@ -1131,7 +1132,7 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
     },
     {
       label: 'ROCE',
-      value: formatPercentage(details.roce),
+      value: formatReturnPercentage(details.roce, details.investedCapital),
       tone: accentValueClass,
     },
   ];
@@ -1389,8 +1390,8 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
     },
     {
       key: 'net-income-before-tax',
-      label: taxSummaryLabels.netIncomeBeforeTax,
-      value: formatOperatingAmount(taxRuntime.generic.netIncomeBeforeTax),
+      label: isSpanish ? 'Cashflow anual antes de impuestos' : 'Annual cashflow before tax',
+      value: formatOperatingAmount(details.annualNetCashflow),
       icon: ArrowDownUp,
       panelClass: 'border-violet-100 bg-violet-50/90',
       labelToneClass: 'text-violet-700',
@@ -2285,7 +2286,7 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
               <div className="property-summary-kpis grid grid-cols-2 gap-2.5 sm:grid-cols-3">
                 {[...heroMetrics,
                   { label: 'Property equity', value: formatOperatingAmount(details.equity), tone: appTextStrongClass },
-                  { label: 'ROCE', value: formatPercentage(details.roce), tone: details.roce >= 0 ? successValueClass : dangerValueClass },
+                  { label: 'ROCE', value: formatReturnPercentage(details.roce, details.investedCapital), tone: details.investedCapital > 0 ? (details.roce >= 0 ? successValueClass : dangerValueClass) : appTextMutedClass },
                 ].map((metric, index) => {
                   const Icon = [Home, Coins, TrendingUp, Landmark, Wallet2, Percent][index];
                   const subtext = index === 3 && mortgageLtv !== null ? `${formatPercentage(mortgageLtv, 1)} LTV` : undefined;
