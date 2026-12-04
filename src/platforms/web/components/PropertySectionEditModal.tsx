@@ -44,6 +44,7 @@ export const PropertySectionEditModal: React.FC<PropertySectionEditModalProps> =
   rentPayments = [],
 }) => {
   const { t } = useSettings();
+  const isSpanish = t('common.save') === 'Guardar';
   const activeLease = useMemo(() => getActiveLease(property) ?? createDefaultLease(property), [property]);
   const [occupancyStatus, setOccupancyStatus] = useState(property.occupancyStatus);
   const [leaseType, setLeaseType] = useState(property.leaseType ?? '');
@@ -844,7 +845,7 @@ export const PropertySectionEditModal: React.FC<PropertySectionEditModalProps> =
           <div className={`space-y-4 rounded-2xl border p-4 ${appBorderClass} ${appPanelClass}`}>
             <div>
               <label className={`text-xs font-semibold uppercase tracking-[0.18em] ${appTextSoftClass}`}>
-                Primary Reference URL
+                {isSpanish ? 'Enlace de referencia principal' : 'Primary reference URL'}
               </label>
               <input
                 className={`mt-2 w-full rounded-2xl px-3 py-2 ${appInputClass}`}
@@ -855,19 +856,19 @@ export const PropertySectionEditModal: React.FC<PropertySectionEditModalProps> =
             </div>
             <div>
               <label className={`text-xs font-semibold uppercase tracking-[0.18em] ${appTextSoftClass}`}>
-                Additional Reference URLs
+                {isSpanish ? 'Otros enlaces de referencia' : 'Additional reference links'}
               </label>
               <textarea
                 className={`mt-2 w-full rounded-2xl px-3 py-2 ${appInputClass}`}
                 rows={8}
                 value={documentImageUrls}
                 onChange={(event) => setDocumentImageUrls(event.target.value)}
-                placeholder="One URL per line"
+                placeholder={isSpanish ? 'Un enlace por línea' : 'One link per line'}
               />
             </div>
             <div>
               <label className={`text-xs font-semibold uppercase tracking-[0.18em] ${appTextSoftClass}`}>
-                Primary Reference Index
+                {isSpanish ? 'Posición del enlace principal' : 'Primary reference position'}
               </label>
               <input
                 type="number"

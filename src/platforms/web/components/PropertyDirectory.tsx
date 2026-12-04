@@ -24,9 +24,26 @@ interface PropertyDirectoryProps {
 }
 
 const occupancyTone: Record<OccupancyStatus, string> = {
-  occupied: 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-500/25 dark:bg-emerald-500/10 dark:text-emerald-300',
-  vacant: 'border-slate-200 bg-slate-100 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300',
-  'tenant-to-be-confirmed': 'border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-500/25 dark:bg-amber-500/10 dark:text-amber-300',
+  occupied: 'border-emerald-200 bg-white/95 text-emerald-800 dark:border-emerald-500/25 dark:bg-slate-950/90 dark:text-emerald-300',
+  vacant: 'border-slate-200 bg-white/95 text-slate-700 dark:border-slate-700 dark:bg-slate-950/90 dark:text-slate-300',
+  'tenant-to-be-confirmed': 'border-amber-200 bg-white/95 text-amber-800 dark:border-amber-500/25 dark:bg-slate-950/90 dark:text-amber-300',
+};
+
+const knownPropertyTypes = new Set([
+  'Apartment',
+  'House',
+  'Garage / Parking',
+  'Commercial Unit',
+  'Storage Room',
+  'Land',
+  'Other',
+]);
+
+const countryTranslationKeys: Record<string, string> = {
+  Spain: 'properties.form.countryOptions.spain',
+  Argentina: 'properties.form.countryOptions.argentina',
+  Portugal: 'properties.form.countryOptions.portugal',
+  Other: 'properties.form.countryOptions.other',
 };
 
 export const PropertyDirectory: React.FC<PropertyDirectoryProps> = ({ items, onOpenProperty, onAddProperty }) => {
@@ -40,9 +57,9 @@ export const PropertyDirectory: React.FC<PropertyDirectoryProps> = ({ items, onO
     [items, occupancy, query, sort]
   );
   const formatValue = (value: number, currency: PropertyDirectoryItem['metrics']['valuationDisplayCurrency']) =>
-    formatPortfolioDisplayCurrency(value, currency, 'valuation', { reportingCurrency: settings.currency, rateOverrides: fxRates });
+    formatPortfolioDisplayCurrency(value, currency, 'valuation', { reportingCurrency: settings.currency, rateOverrides: fxRates, forceGrouping: true });
   const formatOperating = (value: number, currency: PropertyDirectoryItem['metrics']['operatingDisplayCurrency']) =>
-    formatPortfolioDisplayCurrency(value, currency, 'operating', { reportingCurrency: settings.currency, rateOverrides: fxRates });
+    formatPortfolioDisplayCurrency(value, currency, 'operating', { reportingCurrency: settings.currency, rateOverrides: fxRates, forceGrouping: true });
   const occupancyLabel = (status: OccupancyStatus) => t(`properties.directory.occupancy.${status}`);
 
   return (
@@ -97,32 +114,53 @@ export const PropertyDirectory: React.FC<PropertyDirectoryProps> = ({ items, onO
           <p className={`mt-2 text-sm ${appTextMutedClass}`}>{t('properties.directory.noResultsBody')}</p>
         </div>
       ) : (
-        <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 xl:grid-cols-3">
-          {visibleItems.map((item) => {
+        <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 xl:grid-cols-6">
+          {visibleItems.map((item, index) => {
             const { property, metrics } = item;
             const ltvLabel = item.ltv === null ? t('common.notProvided') : formatPercentage(item.ltv);
+            const isLastItem = index === visibleItems.length - 1;
+            const isFirstItemInLastPair = index === visibleItems.length - 2;
+            const centerAtTwoColumns = visibleItems.length % 2 === 1 && isLastItem;
+            const centerAtThreeColumns =
+              (visibleItems.length % 3 === 1 && isLastItem) ||
+              (visibleItems.length % 3 === 2 && isFirstItemInLastPair);
+            const threeColumnStart =
+              visibleItems.length % 3 === 1 && isLastItem ? 'xl:col-start-3' : 'xl:col-start-2';
+            const localizedPropertyType = item.propertyType
+              ? knownPropertyTypes.has(item.propertyType)
+                ? t(`properties.form.propertyTypeOptions.${item.propertyType}`)
+                : item.propertyType
+              : null;
+            const localizedCountry = item.shortLocation
+              .split(', ')
+              .map((part) => countryTranslationKeys[part] ? t(countryTranslationKeys[part]) : part)
+              .join(', ');
+            const cardPlacement = [
+              centerAtTwoColumns ? 'sm:col-start-2 xl:col-start-auto' : '',
+              centerAtThreeColumns ? threeColumnStart : '',
+            ].filter(Boolean).join(' ');
             return (
-              <article key={property.id} className={`${appPanelClass} group overflow-hidden transition hover:-translate-y-0.5 hover:shadow-[0_18px_38px_-26px_rgba(15,23,42,0.45)]`}>
+              <article key={property.id} className={`${appPanelClass} group overflow-hidden transition hover:-translate-y-0.5 hover:shadow-[0_18px_38px_-26px_rgba(15,23,42,0.45)] xl:col-span-2 ${cardPlacement}`}>
                 <button type="button" onClick={() => onOpenProperty(property.id)} className="block w-full text-left" aria-label={`${t('properties.directory.open')} ${property.name}`}>
-                  <div className="relative h-[14.875rem] overflow-hidden border-b border-[#e5e7eb] bg-[#f4f6f8]">
+                  <div className="relative h-[12rem] overflow-hidden border-b border-[#e5e7eb] bg-[#f4f6f8]">
                     {item.heroImageUrl ? <img src={item.heroImageUrl} alt="" className="h-full w-full object-cover transition duration-300 group-hover:scale-[1.02]" /> : <div className="flex h-full items-center justify-center bg-[#f4f6f8]"><Building2 className="h-8 w-8 text-slate-300" /></div>}
                     <div className="absolute left-3 top-3 flex max-w-[calc(100%-1.5rem)] flex-wrap gap-1.5">
-                      <span className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold ${occupancyTone[property.occupancyStatus]}`}>{occupancyLabel(property.occupancyStatus)}</span>
-                      {item.propertyType ? <span className="rounded-full border border-white/70 bg-white/90 px-2.5 py-1 text-[11px] font-semibold text-slate-700">{item.propertyType}</span> : null}
+                      <span className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold shadow-sm backdrop-blur-sm ${occupancyTone[property.occupancyStatus]}`}>{occupancyLabel(property.occupancyStatus)}</span>
+                      {localizedPropertyType ? <span className="rounded-full border border-white/90 bg-white/95 px-2.5 py-1 text-[11px] font-semibold text-slate-800 shadow-sm backdrop-blur-sm">{localizedPropertyType}</span> : null}
                     </div>
                   </div>
                   <div className="p-5">
                     <div className="flex items-start justify-between gap-3">
                       <div className="min-w-0">
                         <h3 className={`truncate text-xl font-semibold ${appTextStrongClass}`}>{property.name}</h3>
-                        <p className={`mt-1.5 flex items-center gap-1 truncate text-sm ${appTextMutedClass}`}><MapPin className="h-3.5 w-3.5 shrink-0" />{item.shortLocation || t('common.notProvided')}</p>
+                        <p className={`mt-1.5 flex items-center gap-1 truncate text-sm ${appTextMutedClass}`}><MapPin className="h-3.5 w-3.5 shrink-0" />{localizedCountry || t('common.notProvided')}</p>
                       </div>
                     </div>
                     <div className={`mt-4 grid grid-cols-2 border-y ${appBorderClass}`}>
-                      <div className={`border-b border-r py-3.5 pr-3 ${appBorderClass}`}><p className={`text-xs ${appTextMutedClass}`}>{t('properties.directory.metrics.rent')}</p><p className="mt-1 text-lg font-bold text-emerald-700 dark:text-emerald-300">{formatOperating(metrics.annualRentalIncome / 12, metrics.operatingDisplayCurrency)}</p></div>
-                      <div className={`border-b py-3.5 pl-3 ${appBorderClass}`}><p className={`text-xs ${appTextMutedClass}`}>{t('properties.directory.metrics.cashflow')}</p><p className={`mt-1 text-lg font-bold ${metrics.netMonthlyCashflow >= 0 ? 'text-emerald-700 dark:text-emerald-300' : 'text-rose-700 dark:text-rose-300'}`}>{formatOperating(metrics.netMonthlyCashflow, metrics.operatingDisplayCurrency)}</p></div>
-                      <div className="border-r py-3.5 pr-3"><p className={`text-xs ${appTextMutedClass}`}>{t('properties.directory.metrics.value')}</p><p className={`mt-1 text-lg font-bold ${appTextStrongClass}`}>{formatValue(metrics.currentEstimatedValue, metrics.valuationDisplayCurrency)}</p></div>
-                      <div className="py-3.5 pl-3"><p className={`text-xs ${appTextMutedClass}`}>{item.ltv === null ? t('properties.directory.metrics.equity') : t('properties.directory.metrics.ltv')}</p><p className={`mt-1 text-lg font-bold ${appTextStrongClass}`}>{item.ltv === null ? formatValue(metrics.equity, metrics.valuationDisplayCurrency) : ltvLabel}</p></div>
+                      <div className={`border-b border-r py-3 pr-3 ${appBorderClass}`}><p className={`text-xs ${appTextMutedClass}`}>{t('properties.directory.metrics.rent')}</p><p className="mt-1 text-xl font-bold tracking-tight text-emerald-800 dark:text-emerald-300">{formatOperating(metrics.annualRentalIncome / 12, metrics.operatingDisplayCurrency)}</p></div>
+                      <div className={`border-b py-3 pl-3 ${appBorderClass}`}><p className={`text-xs ${appTextMutedClass}`}>{t('properties.directory.metrics.cashflow')}</p><p className={`mt-1 text-xl font-bold tracking-tight ${metrics.netMonthlyCashflow >= 0 ? 'text-emerald-800 dark:text-emerald-300' : 'text-rose-800 dark:text-rose-300'}`}>{formatOperating(metrics.netMonthlyCashflow, metrics.operatingDisplayCurrency)}</p></div>
+                      <div className="border-r py-2.5 pr-3"><p className={`text-xs ${appTextMutedClass}`}>{t('properties.directory.metrics.value')}</p><p className={`mt-1 text-base font-semibold ${appTextStrongClass}`}>{formatValue(metrics.currentEstimatedValue, metrics.valuationDisplayCurrency)}</p></div>
+                      <div className="py-2.5 pl-3"><p className={`text-xs ${appTextMutedClass}`}>{item.ltv === null ? t('properties.directory.metrics.equity') : t('properties.directory.metrics.ltv')}</p><p className={`mt-1 text-base font-semibold ${appTextStrongClass}`}>{item.ltv === null ? formatValue(metrics.equity, metrics.valuationDisplayCurrency) : ltvLabel}</p></div>
                     </div>
                     <div className={`mt-2.5 flex items-center justify-between pt-1 text-sm font-semibold ${appTextStrongClass}`}><span>{t('properties.directory.openDetails')}</span><ChevronRight className="h-4 w-4 text-sky-600 dark:text-sky-300" /></div>
                   </div>

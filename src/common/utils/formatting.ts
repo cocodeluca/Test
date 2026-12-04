@@ -23,17 +23,24 @@ export const formatCurrencyValue = (
   options?: {
     minimumFractionDigits?: number;
     maximumFractionDigits?: number;
+    forceGrouping?: boolean;
   }
 ): string => {
   const digits = getCurrencyFractionDigits(currency);
-
-  return new Intl.NumberFormat(getUiLocale(), {
+  const numberFormatOptions: Intl.NumberFormatOptions = {
     style: 'currency',
     currency,
     localeMatcher: 'best fit',
     minimumFractionDigits: options?.minimumFractionDigits ?? digits,
     maximumFractionDigits: options?.maximumFractionDigits ?? digits,
-  }).format(value);
+  };
+
+  if (options?.forceGrouping) {
+    // Newer browsers support "always"; older TypeScript Intl typings only list booleans.
+    (numberFormatOptions as unknown as { useGrouping: string }).useGrouping = 'always';
+  }
+
+  return new Intl.NumberFormat(getUiLocale(), numberFormatOptions).format(value);
 };
 
 export const formatCurrency = (
@@ -75,6 +82,7 @@ export const formatPortfolioDisplayCurrency = (
     rateOverrides?: number | Partial<Record<DisplayCurrency, number>>;
     minimumFractionDigits?: number;
     maximumFractionDigits?: number;
+    forceGrouping?: boolean;
   }
 ): string => {
   const reportingCurrency = options?.reportingCurrency ?? getCurrencyCode();
@@ -84,6 +92,7 @@ export const formatPortfolioDisplayCurrency = (
   return formatCurrencyValue(convertedValue, targetCurrency, {
     minimumFractionDigits: options?.minimumFractionDigits ?? 0,
     maximumFractionDigits: options?.maximumFractionDigits ?? 0,
+    forceGrouping: options?.forceGrouping,
   });
 };
 

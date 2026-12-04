@@ -114,6 +114,32 @@ export const mapAnnualWealthCreationParts = (
   { key: 'appreciation' as const, label: labels.appreciation, amount: amounts.appreciation, color: amounts.appreciation < 0 ? '#dc2626' : '#aab3c1' },
 ]);
 
+export const getConsistentMonthlyMortgageSplit = (
+  payment: number,
+  interest: number | null,
+  projectedPrincipal: number | null
+) => ({
+  interest,
+  principal: interest === null ? projectedPrincipal : payment - interest,
+});
+
+export const roundAnnualWealthCreationAmounts = (amounts: Record<AnnualWealthPartKey, number>) => ({
+  cashflow: Math.round(amounts.cashflow * 100) / 100,
+  principal: Math.round(amounts.principal * 100) / 100,
+  appreciation: Math.round(amounts.appreciation * 100) / 100,
+});
+
+export const getAfterTaxCashflowBridge = (
+  annualCashflowBeforeTax: number,
+  estimatedTax: number,
+  annualAfterTaxCashflow: number
+) => ({
+  annualCashflowBeforeTax,
+  estimatedTax,
+  annualAfterTaxCashflow,
+  monthlyAfterTaxCashflow: annualAfterTaxCashflow / 12,
+});
+
 export const getCashflowBreakdownKind = (
   label: string,
   incomeLabel: string,
@@ -245,7 +271,7 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
   };
   const visibleModules = useMemo(() => getVisibleWorkspaceModules(settings), [settings]);
   const canGenerateReport = Boolean(onGenerateReport) && visibleModules.includes('reports');
-  const details = calculatePropertyDetails(safeProperty, safeMortgage);
+  const details = calculatePropertyDetails(safeProperty, safeMortgage, fxRates, { requireCurrentActiveLease: true });
   const taxRuntime = calculatePropertyTaxRuntime(safeProperty, details.annualNetCashflow);
   const activeLease = getActiveLease(safeProperty);
   const leaseHistory = activeLease ? calculateLeaseAdjustmentHistory(activeLease) : [];
@@ -277,7 +303,7 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
     Math.min(safeProperty.primaryImageIndex ?? 0, Math.max(galleryImages.length - 1, 0))
   );
   const [isLightboxOpen, setIsLightboxOpen] = useState(false);
-  const [activeTab, setActiveTab] = useState<PropertyTab>('overview');
+  const [activeTab, setActiveTab] = useState<PropertyTab>(activeTabOverride ?? 'overview');
   const [selectedDocumentCategory, setSelectedDocumentCategory] = useState<
     'all' | PropertyDocumentCategoryKey
   >('all');
@@ -302,8 +328,7 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
     activeLease?.lateFeeCurrency ?? safeProperty.lateFeeCurrency ?? rentCurrency;
   const mortgageDisplayCurrency = safeMortgage?.currency ?? operatingCurrency;
   const totalCost = safeProperty.totalInitialInvestment || safeProperty.totalPurchaseCost;
-  const ownMoney =
-    safeProperty.totalCashInvestedForPurchase || safeProperty.cashInvested || details.investedCapital;
+  const ownMoney = details.ownCapitalInvested.total;
   const setupCosts = Math.max(
     totalCost - convertCurrency(safeProperty.purchasePrice, purchasePriceCurrency, operatingCurrency),
     0
@@ -321,6 +346,18 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
       reportingCurrency: settings.currency,
       rateOverrides: fxRates,
     });
+  const formatPreciseAmount = (
+    value: number,
+    sourceCurrency: typeof operatingCurrency,
+    domain: 'operating' | 'valuation'
+  ) => formatPortfolioDisplayCurrency(value, sourceCurrency, domain, {
+    reportingCurrency: settings.currency,
+    rateOverrides: fxRates,
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  const formatReturnPercentage = (value: number, denominator: number) =>
+    denominator > 0 ? formatPercentage(value) : '—';
   const formatPerSquareMeterAmount = (
     value: number,
     sourceCurrency: typeof propertyValueCurrency = propertyValueCurrency
@@ -349,6 +386,20 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
           {
             reportingCurrency: settings.currency,
             rateOverrides: fxRates,
+          }
+        );
+  const formatMortgageOperatingPreciseAmount = (value: number | null) =>
+    value === null
+      ? t('common.notSpecified')
+      : formatPortfolioDisplayCurrency(
+          convertCurrency(value, operatingCurrency, mortgageDisplayCurrency),
+          mortgageDisplayCurrency,
+          'operating',
+          {
+            reportingCurrency: settings.currency,
+            rateOverrides: fxRates,
+            minimumFractionDigits: 2,
+            maximumFractionDigits: 2,
           }
         );
 
@@ -820,6 +871,19 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
     property.country === 'Spain'
       ? t('properties.form.countryOptions.spain')
       : property.country;
+  const localizePropertyValue = (value: string | undefined) => {
+    if (!value || !isSpanish) return value;
+    const translations: Record<string, string> = {
+      Furnished: 'Amueblado',
+      Unfurnished: 'Sin amueblar',
+      Renovated: 'Reformado',
+      'Long-term residential': 'Residencial de larga duración',
+      'Short-term': 'Corta estancia',
+      Seasonal: 'Temporal',
+      Tourist: 'Turístico',
+    };
+    return translations[value] ?? value;
+  };
   const currencyContextLabel =
     settings.currency === 'ARS'
       ? isSpanish
@@ -852,13 +916,29 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
     },
   ];
 
-  const projectedAnnualAppreciationAmount =
+  const projectedAnnualAppreciationAmount = convertCurrency(
     safeProperty.currentEstimatedValue *
-    ((safeProperty.expectedAnnualAppreciationPct ?? safeProperty.expectedPropertyAppreciationPct ?? 0) / 100);
-  const annualValueCreation =
-    (details.annualPrincipalAmortized ?? 0) +
-    details.annualNetCashflow +
-    projectedAnnualAppreciationAmount;
+      ((safeProperty.expectedAnnualAppreciationPct ?? safeProperty.expectedPropertyAppreciationPct ?? 0) / 100),
+    currentEstimatedValueCurrency,
+    operatingCurrency,
+    fxRates
+  );
+  const annualWealthAmounts = roundAnnualWealthCreationAmounts({
+    cashflow: details.annualNetCashflow,
+    principal: details.annualPrincipalAmortized ?? 0,
+    appreciation: projectedAnnualAppreciationAmount,
+  });
+  const afterTaxCashflowBridge = getAfterTaxCashflowBridge(
+    details.annualNetCashflow,
+    taxRuntime.generic.estimatedTax,
+    taxRuntime.generic.annualAfterTaxCashflow
+  );
+  const annualValueCreation = Object.values(annualWealthAmounts).reduce((total, amount) => total + amount, 0);
+  const monthlyMortgageSplit = getConsistentMonthlyMortgageSplit(
+    details.monthlyMortgagePayment,
+    details.monthlyMortgageInterest,
+    details.monthlyPrincipalAmortized
+  );
   const totalOperatingAndInsurance =
     details.monthlyOperatingExpenses + details.monthlyInsuranceExpenses;
   const financeKpis: Array<{
@@ -877,19 +957,19 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
     },
     {
       label: t('properties.labels.netYield'),
-      value: formatPercentage(details.netYield),
+      value: formatReturnPercentage(details.netYield, safeProperty.currentEstimatedValue),
       icon: CircleDollarSign,
       tone: 'success',
     },
     {
       label: 'ROCE',
-      value: formatPercentage(details.roce),
+      value: formatReturnPercentage(details.roce, details.investedCapital),
       icon: TrendingUp,
       tone: 'info',
     },
     {
       label: t('dashboard.annualValueCreation'),
-      value: formatValuationAmount(annualValueCreation),
+      value: formatPreciseAmount(annualValueCreation, operatingCurrency, 'operating'),
       icon: Banknote,
       tone: 'warning',
     },
@@ -992,7 +1072,7 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
     },
     {
       label: t('properties.labels.ownMoney'),
-      value: formatValuationAmount(ownMoney),
+      value: ownMoney === null ? t('common.notSpecified') : formatOperatingAmount(ownMoney),
       valueClass: appTextStrongClass,
     },
     {
@@ -1020,19 +1100,19 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
   const returnMetricRows = [
     {
       label: t('properties.labels.grossYield'),
-      value: formatPercentage(details.grossYield),
+      value: formatReturnPercentage(details.grossYield, safeProperty.currentEstimatedValue),
       icon: Coins,
       valueClass: appTextStrongClass,
     },
     {
       label: t('properties.labels.netYield'),
-      value: formatPercentage(details.netYield),
+      value: formatReturnPercentage(details.netYield, safeProperty.currentEstimatedValue),
       icon: CircleDollarSign,
       valueClass: successValueClass,
     },
     {
       label: 'ROCE',
-      value: formatPercentage(details.roce),
+      value: formatReturnPercentage(details.roce, details.investedCapital),
       icon: TrendingUp,
       valueClass: accentValueClass,
     },
@@ -1050,9 +1130,7 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
       appreciation: t('dashboard.projectedAppreciation'),
     },
     {
-      cashflow: details.annualNetCashflow,
-      principal: details.annualPrincipalAmortized ?? 0,
-      appreciation: projectedAnnualAppreciationAmount,
+      ...annualWealthAmounts,
     }
   );
   const operatingExpenseRows = [
@@ -1069,6 +1147,10 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
       value: formatOperatingAmount(details.annualIbi),
     },
   ];
+  const managementFeeUsesRateFallback =
+    (safeProperty.annualManagementFees ?? 0) <= 0 &&
+    (safeProperty.propertyManagementRate ?? 0) > 0 &&
+    !(safeProperty.recurringExpenses ?? []).some((expense) => expense.expenseType === 'management-fees');
   const insuranceRows = [
     {
       label: t('properties.form.annualHomeInsurance'),
@@ -1131,7 +1213,7 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
     },
     {
       label: 'ROCE',
-      value: formatPercentage(details.roce),
+      value: formatReturnPercentage(details.roce, details.investedCapital),
       tone: accentValueClass,
     },
   ];
@@ -1170,7 +1252,14 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
       ? t('properties.mortgageImpact.variableRate')
       : t('properties.mortgageImpact.fixedRate')
     : t('common.notSpecified');
-  const mortgageTypeLabel = mortgage?.mortgageType?.trim() || mortgageRateTypeLabel;
+  const rawMortgageType = mortgage?.mortgageType?.trim();
+  const mortgageTypeLabel = rawMortgageType === 'Fixed bonificable'
+    ? isSpanish ? 'Fija bonificada' : 'Fixed with discounts'
+    : rawMortgageType === 'Fixed'
+      ? isSpanish ? 'Fija' : 'Fixed'
+      : rawMortgageType === 'Variable'
+        ? isSpanish ? 'Variable' : 'Variable'
+        : rawMortgageType || mortgageRateTypeLabel;
   const mortgageRentBurdenLabel =
     details.monthlyRent > 0 && details.monthlyMortgagePayment > 0
       ? t('properties.mortgageImpact.rentBurden', {
@@ -1189,7 +1278,7 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
   const taxSummaryLabels = {
     taxTitle: isSpanish ? 'Fiscalidad' : 'Tax',
     taxSubtitle: isSpanish
-      ? 'Entiende tu posicion fiscal y el cashflow despues de impuestos de esta propiedad.'
+      ? 'Consulta el resultado fiscal estimado y cómo se refleja en el flujo neto de esta propiedad.'
       : 'Understand your tax position and after-tax cashflow for this property.',
     personalTaxProfile: isSpanish ? 'Perfil fiscal personal' : 'Personal Tax Profile',
     personalTaxProfileHelp: isSpanish
@@ -1199,10 +1288,15 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
     filingMode: isSpanish ? 'Modo de declaracion' : 'Filing mode',
     taxResidency: isSpanish ? 'Residencia fiscal' : 'Tax residency',
     country: isSpanish ? 'Pais' : 'Country',
-    taxResultFlow: isSpanish ? 'Flujo del resultado fiscal' : 'Tax result flow',
+    taxResultFlow: isSpanish ? 'Base imponible estimada' : 'Estimated taxable income',
     taxResultFlowHelp: isSpanish
-      ? 'De ingresos brutos a cashflow neto despues de impuestos.'
-      : 'From gross rental income to after-tax cashflow.',
+      ? 'La base imponible y el impuesto se calculan con los supuestos fiscales; el puente de cashflow se muestra por separado.'
+      : 'The taxable income and estimated tax use the saved tax assumptions; the cashflow bridge is shown separately.',
+    cashflowBridgeTitle: isSpanish ? 'Puente de cashflow' : 'Cashflow bridge',
+    cashflowBridgeHelp: isSpanish
+      ? 'El impuesto estimado se resta del cashflow anual antes de impuestos; el resultado anual se divide entre 12.'
+      : 'Estimated tax is subtracted from annual cashflow before tax; the annual result is divided by 12.',
+    cashflowBeforeTax: isSpanish ? 'Cashflow anual antes de impuestos' : 'Annual cashflow before tax',
     annualAmount: isSpanish ? 'Importe anual' : 'Annual amount',
     totalDeductibleExpenses: isSpanish ? 'Total gastos deducibles' : 'Total deductible expenses',
     assumptionsPanel: isSpanish ? 'Supuestos fiscales' : 'Tax assumptions',
@@ -1214,10 +1308,10 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
     grossRentalIncome: isSpanish ? 'Ingreso bruto por alquiler' : 'Gross rental income',
     deductibleExpenses: isSpanish ? 'Gastos deducibles' : 'Deductible expenses',
     nonDeductibleExpenses: isSpanish ? 'Gastos no deducibles' : 'Non-deductible expenses',
-    netIncomeBeforeTax: isSpanish ? 'Ingreso neto antes de impuestos' : 'Net income before tax',
+    netIncomeBeforeTax: isSpanish ? 'Base imponible antes del impuesto' : 'Taxable income before estimated tax',
     estimatedTax: isSpanish ? 'Impuesto estimado' : 'Estimated tax',
-    annualAfterTaxCashflow: isSpanish ? 'Cashflow anual después de impuestos' : 'Annual after-tax cashflow',
-    monthlyAfterTaxCashflow: isSpanish ? 'Cashflow mensual después de impuestos' : 'Monthly after-tax cashflow',
+    annualAfterTaxCashflow: isSpanish ? 'Flujo anual después de impuestos' : 'Annual after-tax cashflow',
+    monthlyAfterTaxCashflow: isSpanish ? 'Flujo mensual después de impuestos' : 'Monthly after-tax cashflow',
     ownershipPercentage: isSpanish ? 'Porcentaje de titularidad' : 'Ownership percentage',
     taxYear: isSpanish ? 'Año fiscal' : 'Tax year',
     taxModule: isSpanish ? 'Módulo fiscal' : 'Tax module',
@@ -1257,6 +1351,14 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
       : 'No rent adjustments recorded yet.',
   };
 
+  const taxModuleDisplayLabel = isSpanish
+    ? ({
+        'Spain Tax Module': 'Módulo fiscal de España',
+        'Portugal Tax Module': 'Módulo fiscal de Portugal',
+        'Argentina Tax Module': 'Módulo fiscal de Argentina',
+        'Generic Tax Module': 'Módulo fiscal general',
+      } as Record<string, string>)[taxRuntime.profile.label] ?? taxRuntime.profile.label
+    : taxRuntime.profile.label;
   const taxResidencyCountry =
     settings.taxProfile.taxResidencyCountry?.trim() || localizedCountry || taxSummaryLabels.noValue;
   const getCountryFlag = (countryName: string | undefined | null) => {
@@ -1338,10 +1440,23 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
     },
   ];
 
+  const translatedTaxStatus = (label: string) => {
+    if (!isSpanish) return label;
+    const translations: Record<string, string> = {
+      'Mortgage interest imported': 'Interés hipotecario importado',
+      'Estimated tax available': 'Impuesto estimado disponible',
+      'Tax estimate needs review': 'Estimación de impuestos pendiente de revisión',
+      'Country-specific rules applied': 'Reglas específicas del país aplicadas',
+      'Generic tax mode': 'Modo fiscal general',
+    };
+    return translations[label] ?? label;
+  };
   const mortgageInterestBadge =
     taxRuntime.generic.deductibleExpenseItems.find((item) => item.id === 'mortgage-interest')?.badges?.[0];
-  const estimateStatusBadge = taxRuntime.generic.statusIndicators.find((status) => status.id === 'estimate-status');
-  const countryStatusBadge = taxRuntime.generic.statusIndicators.find((status) => status.id === 'country-status');
+  const estimateStatus = taxRuntime.generic.statusIndicators.find((status) => status.id === 'estimate-status');
+  const estimateStatusBadge = estimateStatus ? { ...estimateStatus, label: translatedTaxStatus(estimateStatus.label) } : undefined;
+  const countryStatus = taxRuntime.generic.statusIndicators.find((status) => status.id === 'country-status');
+  const countryStatusBadge = countryStatus ? { ...countryStatus, label: translatedTaxStatus(countryStatus.label) } : undefined;
   const taxStatusBadges: Array<{
     id: string;
     label: string;
@@ -1350,7 +1465,7 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
   }> = [
     {
       id: 'module-badge',
-      label: taxRuntime.profile.label,
+      label: taxModuleDisplayLabel,
       tone: taxRuntime.profile.country.toLowerCase() === 'spain' ? 'info' : 'neutral',
       flag: getSafeCountryFlag(taxRuntime.profile.country),
     },
@@ -1358,7 +1473,7 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
       ? [
           {
             id: mortgageInterestBadge.id,
-            label: mortgageInterestBadge.label,
+            label: translatedTaxStatus(mortgageInterestBadge.label),
             tone: mortgageInterestBadge.tone,
           },
         ]
@@ -1366,7 +1481,7 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
     ...(estimateStatusBadge ? [estimateStatusBadge] : []),
     ...(countryStatusBadge ? [countryStatusBadge] : []),
   ];
-  const taxFlowCards = [
+  const taxBaseCards = [
     {
       key: 'gross-rental-income',
       label: taxSummaryLabels.grossRentalIncome,
@@ -1409,15 +1524,29 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
         ? formatPercentage(taxRuntime.spain.estimatedPersonalMarginalIrpfRate * 100, 1)
         : undefined,
     },
+  ];
+  const cashflowBridgeCards = [
     {
-      key: 'annual-after-tax-cashflow',
+      key: 'cashflow-before-tax',
+      label: taxSummaryLabels.cashflowBeforeTax,
+      value: formatPreciseAmount(afterTaxCashflowBridge.annualCashflowBeforeTax, operatingCurrency, 'operating'),
+      panelClass: 'border-sky-100 bg-sky-50/90',
+      valueToneClass: appTextStrongClass,
+    },
+    {
+      key: 'estimated-cashflow-tax',
+      label: taxSummaryLabels.estimatedTax,
+      value: formatPreciseAmount(afterTaxCashflowBridge.estimatedTax, operatingCurrency, 'operating'),
+      panelClass: 'border-amber-100 bg-amber-50/90',
+      valueToneClass: warningValueClass,
+    },
+    {
+      key: 'cashflow-after-tax',
       label: taxSummaryLabels.annualAfterTaxCashflow,
-      value: formatOperatingAmount(taxRuntime.generic.annualAfterTaxCashflow),
-      icon: TrendingUp,
+      value: formatPreciseAmount(afterTaxCashflowBridge.annualAfterTaxCashflow, operatingCurrency, 'operating'),
+      subtext: `${formatPreciseAmount(afterTaxCashflowBridge.monthlyAfterTaxCashflow, operatingCurrency, 'operating')} ${isSpanish ? '/ mes' : '/ month'}`,
       panelClass: 'border-[rgba(31,79,136,0.18)] bg-[linear-gradient(135deg,rgba(31,79,136,0.96),rgba(38,94,165,0.9))]',
-      labelToneClass: 'text-white/80',
       valueToneClass: 'text-white',
-      subtext: formatOperatingAmount(taxRuntime.generic.monthlyAfterTaxCashflow),
     },
   ];
 
@@ -1425,7 +1554,7 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
     {
       key: 'tax-module',
       label: taxSummaryLabels.taxModule,
-      value: taxRuntime.profile.label,
+      value: taxModuleDisplayLabel,
     },
     {
       key: 'non-deductible-expenses',
@@ -1459,7 +1588,7 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
   const taxAssumptionItems = [
     {
       key: 'module',
-      title: taxRuntime.profile.label,
+      title: taxModuleDisplayLabel,
       body: isSpanish
         ? 'Reglas especificas del pais activas.'
         : 'Country-specific tax rules applied.',
@@ -1628,11 +1757,11 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
   const leaseSummaryItems = [
     { label: t('properties.form.occupancyStatus'), value: occupancyLabel },
     activeLease?.endDate || property.leaseEndDate
-      ? { label: 'Lease end', value: formatLanguageDate(activeLease?.endDate ?? property.leaseEndDate ?? '') }
+      ? { label: isSpanish ? 'Fin del contrato' : 'Lease end', value: formatLanguageDate(activeLease?.endDate ?? property.leaseEndDate ?? '') }
       : null,
-    property.leaseType ? { label: t('properties.form.leaseType'), value: property.leaseType } : null,
-    rentRuleSummary ? { label: 'Rent update rule', value: rentRuleSummary } : null,
-    nextLeaseUpdateDate ? { label: 'Next update', value: formatLanguageDate(nextLeaseUpdateDate) } : null,
+    property.leaseType ? { label: t('properties.form.leaseType'), value: localizePropertyValue(property.leaseType)! } : null,
+    rentRuleSummary ? { label: isSpanish ? 'Regla de actualización de renta' : 'Rent update rule', value: rentRuleSummary } : null,
+    nextLeaseUpdateDate ? { label: isSpanish ? 'Próxima actualización' : 'Next update', value: formatLanguageDate(nextLeaseUpdateDate) } : null,
     activeLease?.securityDeposit != null
       ? { label: 'Deposit', value: formatOperatingAmount(activeLease.securityDeposit ?? 0, depositCurrency) }
       : null,
@@ -1650,8 +1779,8 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
     property.floor != null ? { label: t('properties.form.floor'), value: String(property.floor) } : null,
     property.yearBuilt ? { label: t('properties.form.yearBuilt'), value: String(property.yearBuilt) } : null,
     property.renovatedYear ? { label: t('properties.form.renovatedYear'), value: String(property.renovatedYear) } : null,
-    property.furnishedStatus ? { label: t('properties.form.furnishedStatus'), value: property.furnishedStatus } : null,
-    property.condition ? { label: t('properties.form.condition'), value: property.condition } : null,
+    property.furnishedStatus ? { label: t('properties.form.furnishedStatus'), value: localizePropertyValue(property.furnishedStatus)! } : null,
+    property.condition ? { label: t('properties.form.condition'), value: localizePropertyValue(property.condition)! } : null,
   ].filter((item): item is { label: string; value: string } => Boolean(item && item.value));
 
   const purchasePerSqm =
@@ -1799,16 +1928,13 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
     }
 
     const wrapperPaddingClass = compact ? 'p-1.5' : 'p-2';
-    const galleryGridClass = compact
-      ? 'grid grid-cols-1 gap-1.5 md:grid-cols-[minmax(0,1.08fr)_160px]'
-      : 'grid grid-cols-1 gap-2 md:grid-cols-[minmax(0,1.08fr)_196px]';
+    const galleryGridClass = compact ? 'grid grid-cols-1 gap-1.5' : 'grid grid-cols-1 gap-2';
     const frameMinHeightClass = compact
       ? 'min-h-[160px] sm:min-h-[196px]'
       : 'min-h-[220px] sm:min-h-[316px]';
     const imageMaxHeightClass = compact ? 'max-h-[250px]' : 'max-h-[470px]';
     const outerButtonPaddingClass = compact ? 'px-1.5 py-1.5 sm:px-2.5 sm:py-2.5' : 'px-2.5 py-2.5 sm:px-4 sm:py-4';
     const overlayPaddingClass = compact ? 'px-2.5 py-2.5 sm:px-3.5 sm:py-3.5' : 'px-4 py-4 sm:px-6 sm:py-6';
-    const thumbnailHeightClass = compact ? 'h-[58px]' : 'h-[70px]';
     const bottomThumbClass = compact ? 'h-12 w-18 rounded-[9px]' : 'h-14 w-20 rounded-[10px]';
 
     if (galleryImages.length === 0) {
@@ -1898,32 +2024,6 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
               ) : null}
             </div>
 
-            <div className="hidden grid-cols-2 gap-2 md:grid md:grid-cols-1">
-              {galleryImages.slice(0, 4).map((imageUrl, index) => {
-                const isActive = index === selectedImageIndex;
-                return (
-                  <button key={`${imageUrl}-${index}`} type="button" onClick={() => setSelectedImageIndex(index)} className={`group relative overflow-hidden rounded-[16px] border p-1 text-left transition ${isActive ? 'border-cyan-400/24 bg-cyan-500/6 shadow-[0_12px_24px_-26px_rgba(6,182,212,0.24)]' : `${appBorderClass} bg-[var(--app-panel-soft)] hover:border-slate-300/55 hover:bg-[var(--app-panel-elevated)] dark:hover:border-white/14`}`}>
-                    <div className="relative overflow-hidden rounded-[12px]">
-                      {imageUrl ? (
-                        <img src={galleryThumbnailImages[index] ?? imageUrl} alt={`${property.name} preview ${index + 1}`} className={`w-full rounded-[15px] object-cover object-center transition duration-300 group-hover:scale-[1.025] ${thumbnailHeightClass}`} />
-                      ) : null}
-                      <div className={`absolute inset-0 transition ${isActive ? 'bg-[linear-gradient(180deg,transparent_0%,rgba(15,23,42,0.12)_100%)] dark:bg-[linear-gradient(180deg,transparent_0%,rgba(8,15,28,0.18)_100%)]' : 'bg-[linear-gradient(180deg,transparent_0%,rgba(15,23,42,0.18)_100%)] group-hover:bg-[linear-gradient(180deg,transparent_0%,rgba(15,23,42,0.12)_100%)] dark:bg-[linear-gradient(180deg,transparent_0%,rgba(8,15,28,0.28)_100%)] dark:group-hover:bg-[linear-gradient(180deg,transparent_0%,rgba(8,15,28,0.16)_100%)]'}`} />
-                    </div>
-                    <div className="mt-2 flex items-center justify-between px-1">
-                      <span className={`text-[11px] font-medium tracking-[0.04em] ${isActive ? 'text-cyan-700 dark:text-cyan-300' : appTextMutedClass}`}>
-                        {index + 1}
-                      </span>
-                      <span className={`inline-flex h-2 w-2 rounded-full transition ${isActive ? 'bg-cyan-400 shadow-[0_0_0_4px_rgba(34,211,238,0.12)]' : 'bg-slate-400/40 group-hover:bg-slate-500/60 dark:bg-white/24 dark:group-hover:bg-[linear-gradient(180deg,rgba(255,251,246,0.64)_0%,rgba(245,239,231,0.62)_100%)]'}`} />
-                    </div>
-                  </button>
-                );
-              })}
-              {galleryImages.length > 4 ? (
-                <button type="button" onClick={() => setActiveTab('gallery')} className={`flex min-h-[68px] items-center justify-center rounded-[16px] border border-dashed px-3 py-2 text-center text-sm font-medium transition ${appBorderClass} ${appTextMutedClass} bg-[var(--app-panel-soft)] hover:border-cyan-400/35 hover:text-cyan-700 dark:hover:text-cyan-300`}>
-                  +{galleryImages.length - 4} {t('properties.labels.morePhotos')}
-                </button>
-              ) : null}
-            </div>
           </div>
 
           {galleryImages.length > 1 ? (
@@ -1963,7 +2063,7 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
       <div className="property-summary-gallery-frame">
         <div className="relative min-h-0 flex-1 overflow-hidden rounded-[18px] bg-[var(--app-panel-inset)]">
           <button type="button" onClick={() => setIsLightboxOpen(true)} onTouchStart={handleGalleryTouchStart} onTouchEnd={handleGalleryTouchEnd} className="group block h-full w-full" aria-label={t('properties.labels.viewAllPhotos')}>
-            <img src={currentGalleryImage} alt={`${property.name} ${selectedImageIndex + 1}`} className="h-full w-full object-cover object-center transition duration-300 group-hover:scale-[1.01]" />
+            <img src={currentGalleryImage} alt={`${property.name} ${selectedImageIndex + 1}`} className="h-full w-full object-contain object-center transition duration-300 group-hover:scale-[1.01]" />
           </button>
           <span className="absolute bottom-3 left-3 rounded-full bg-slate-950/72 px-2.5 py-1 text-[11px] font-semibold text-white">{selectedImageIndex + 1} / {galleryImages.length}</span>
           {hasMultipleImages ? <>
@@ -2026,8 +2126,8 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
         </h3>
         <p className={`mt-1.5 max-w-2xl text-sm leading-6 ${appTextMutedClass}`}>
           {isSpanish
-            ? 'Guarda contratos, facturas, recibos fiscales, polizas, archivos de reformas y otros registros administrativos de esta propiedad.'
-            : 'Store contracts, invoices, tax receipts, insurance files, renovation records, and other administrative property documents here.'}
+            ? 'Consulta los documentos vinculados y lleva un control claro de lo que todavía falta reunir.'
+            : 'Review linked documents and keep track of the records you still need to collect.'}
         </p>
       </div>
       <div className="px-6 py-8">
@@ -2035,23 +2135,19 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
           <div className="mx-auto flex h-20 w-20 items-center justify-center rounded-[24px] border border-slate-200/70 bg-[linear-gradient(180deg,#ffffff_0%,#f8fafc_100%)] shadow-[0_18px_30px_-28px_rgba(15,23,42,0.18)]">
             <FileText className="h-9 w-9 text-slate-400" />
           </div>
-          <h4 className={`mt-5 text-[1.75rem] font-semibold tracking-[-0.05em] ${appTextStrongClass}`}>
-            {isSpanish ? 'Todavia no hay documentos cargados' : 'No documents uploaded yet'}
+          <h4 className={`mt-4 text-xl font-semibold tracking-[-0.04em] ${appTextStrongClass}`}>
+            {isSpanish ? 'Todavía no hay documentos vinculados' : 'No documents linked yet'}
           </h4>
-          <p className={`mx-auto mt-3 max-w-xl text-sm leading-6 ${appTextMutedClass}`}>
+          <p className={`mx-auto mt-2 max-w-xl text-sm leading-6 ${appTextMutedClass}`}>
             {isSpanish
-              ? 'Sube escrituras, contratos de alquiler, facturas, polizas y recibos para organizar los archivos operativos de esta propiedad.'
-              : 'Upload deeds, lease agreements, invoices, insurance policies, and tax receipts to organize this propertys operating files.'}
+              ? 'Puedes añadir enlaces de referencia desde Editar. La aplicación todavía no almacena archivos adjuntos.'
+              : 'You can add reference links from Edit. The app does not store file attachments yet.'}
           </p>
-          <div className="mt-6 inline-flex items-center gap-2 rounded-full border border-slate-200/80 bg-white px-3.5 py-1.5 text-[12px] font-medium text-slate-600">
-            <Clock3 className="h-3.5 w-3.5" />
-            <span>
-              {isSpanish
-                ? 'Vista contextual solamente por ahora'
-                : 'Contextual view only for now'}
-            </span>
-          </div>
-          <div className="mt-6 flex flex-wrap justify-center gap-2">
+          <button type="button" onClick={() => onEdit(property, 'documents')} className={`mt-4 inline-flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold ${appButtonMutedClass} ${appTextStrongClass}`}>
+            <Edit className="h-4 w-4" />
+            {isSpanish ? 'Gestionar enlaces de referencia' : 'Manage reference links'}
+          </button>
+          <div className="mt-4 flex flex-wrap justify-center gap-2">
             {documentCategoryMeta
               .filter((item) =>
                 ['legal', 'rental', 'expenses-tax', 'insurance', 'renovations'].includes(item.key)
@@ -2284,7 +2380,7 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
               </div>
               <div className="property-summary-kpis grid grid-cols-2 gap-2.5 sm:grid-cols-3">
                 {[...heroMetrics,
-                  { label: 'Property equity', value: formatOperatingAmount(details.equity), tone: appTextStrongClass },
+                  { label: isSpanish ? 'Patrimonio neto' : 'Property equity', value: formatOperatingAmount(details.equity), tone: appTextStrongClass },
                   { label: 'ROCE', value: formatPercentage(details.roce), tone: details.roce >= 0 ? successValueClass : dangerValueClass },
                 ].map((metric, index) => {
                   const Icon = [Home, Coins, TrendingUp, Landmark, Wallet2, Percent][index];
@@ -2399,7 +2495,7 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
                     </div>
                     <div className="flex items-center justify-between">
                       <span className={appTextMutedClass}>{t('mortgages.card.monthlyPayment')}</span>
-                      <span className={`font-semibold ${appTextStrongClass}`}>{formatMortgageOperatingAmount(details.monthlyMortgagePayment)}</span>
+                      <span className={`font-semibold ${appTextStrongClass}`}>{formatMortgageOperatingPreciseAmount(details.monthlyMortgagePayment)}</span>
                     </div>
                     <div className="flex items-center justify-between">
                       <span className={appTextMutedClass}>{t('properties.form.annualPrincipalAmortized')}</span>
@@ -2544,7 +2640,7 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
                 <div className="flex justify-between gap-3 py-2 text-[12px]"><span className={appTextMutedClass}>{t('dashboardUi.propertiesOnly.netMonthlyCashflowTitle')}</span><strong className={appTextStrongClass}>{formatOperatingAmount(details.netMonthlyCashflow)}</strong></div>
                 <div className="flex justify-between gap-3 py-2 text-[12px]"><span className={appTextMutedClass}>{t('properties.labels.estimatedTax')}</span><strong className={dangerValueClass}>{taxRuntime.generic.estimatedTax > 0 ? `-${formatOperatingAmount(taxRuntime.generic.estimatedTax / 12)}` : '—'}</strong></div>
               </div>
-              <div className={`mt-2 rounded-xl bg-emerald-50 px-3.5 py-2.5 ${details.netMonthlyCashflow - taxRuntime.generic.estimatedTax / 12 >= 0 ? '' : 'bg-rose-50'}`}><p className={`text-[12px] font-semibold ${appTextStrongClass}`}>{t('dashboardUi.propertiesOnly.afterTaxCashflowTitle')}</p><p className={`text-[clamp(1.45rem,2.6vh,2rem)] font-bold leading-tight ${taxRuntime.generic.estimatedTax > 0 ? (details.netMonthlyCashflow - taxRuntime.generic.estimatedTax / 12 >= 0 ? successValueClass : dangerValueClass) : appTextMutedClass}`}>{taxRuntime.generic.estimatedTax > 0 ? formatOperatingAmount(details.netMonthlyCashflow - taxRuntime.generic.estimatedTax / 12) : '—'}</p><p className={`text-[12px] ${appTextMutedClass}`}>{taxRuntime.generic.estimatedTax > 0 ? t('properties.labels.monthly') : t('dashboardUi.propertiesOnly.setTaxAssumptions')}</p></div>
+              <div className={`mt-2 rounded-xl bg-emerald-50 px-3.5 py-2.5 ${taxRuntime.generic.monthlyAfterTaxCashflow >= 0 ? '' : 'bg-rose-50'}`}><p className={`text-[12px] font-semibold ${appTextStrongClass}`}>{t('dashboardUi.propertiesOnly.afterTaxCashflowTitle')}</p><p className={`text-[clamp(1.45rem,2.6vh,2rem)] font-bold leading-tight ${taxRuntime.generic.estimatedTax > 0 ? (taxRuntime.generic.monthlyAfterTaxCashflow >= 0 ? successValueClass : dangerValueClass) : appTextMutedClass}`}>{taxRuntime.generic.estimatedTax > 0 ? formatOperatingAmount(taxRuntime.generic.monthlyAfterTaxCashflow) : '—'}</p><p className={`text-[12px] ${appTextMutedClass}`}>{taxRuntime.generic.estimatedTax > 0 ? taxSummaryLabels.monthlyAfterTaxCashflow : t('dashboardUi.propertiesOnly.setTaxAssumptions')}</p></div>
               <div className="mt-2 grid grid-cols-2 gap-2">{returnMetricRows.slice(0, 2).map((metric) => <div key={metric.label} className="rounded-lg bg-slate-50 px-2.5 py-2"><p className={`text-[12px] ${appTextMutedClass}`}>{metric.label}</p><p className={`text-sm font-bold ${metric.valueClass}`}>{metric.value}</p></div>)}</div>
             </article>
           </section>
@@ -2557,22 +2653,22 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
               <details className="mt-1"><summary className="cursor-pointer text-[12px] font-semibold text-blue-700">{t('properties.labels.investmentSummary')}</summary>{investmentSummaryRows.map((row) => <div key={row.label} className="flex justify-between gap-2 py-1 text-[12px]"><span className={appTextMutedClass}>{row.label}</span><strong className={row.valueClass}>{row.value}</strong></div>)}</details>
             </article>
             <article className="property-finances-card min-w-0 p-3.5 sm:p-4">
-              <div className="flex flex-wrap items-baseline justify-between gap-2"><h3 className={`text-base font-bold tracking-[-0.03em] ${appTextStrongClass}`}>{t('dashboard.annualValueCreation')}</h3><strong className={`text-xl font-bold ${annualValueCreation >= 0 ? successValueClass : dangerValueClass}`}>{formatValuationAmount(annualValueCreation)}</strong></div>
+              <div className="flex flex-wrap items-baseline justify-between gap-2"><h3 className={`text-base font-bold tracking-[-0.03em] ${appTextStrongClass}`}>{t('dashboard.annualValueCreation')}</h3><strong className={`text-xl font-bold ${annualValueCreation >= 0 ? successValueClass : dangerValueClass}`}>{formatPreciseAmount(annualValueCreation, operatingCurrency, 'operating')}</strong></div>
               <div className="mt-2 flex h-7 overflow-hidden rounded-lg bg-slate-100" aria-label={t('dashboard.annualValueCreation')}>
                 {(() => { const total = annualWealthParts.reduce((sum, part) => sum + Math.abs(part.amount), 0) || 1; return annualWealthParts.map((part) => <div key={part.key} className="flex h-full min-w-0 items-center justify-center overflow-hidden px-1 text-[12px] font-bold" style={{ width: `${Math.abs(part.amount) / total * 100}%`, backgroundColor: part.color, color: part.key === 'appreciation' && part.amount >= 0 ? '#142238' : '#fff' }} title={`${part.label}: ${formatPercentage(Math.abs(part.amount) / total * 100, 1)}`} aria-label={`${part.label}: ${formatPercentage(Math.abs(part.amount) / total * 100, 1)}`}><span className="truncate">{formatPercentage(Math.abs(part.amount) / total * 100, 0)}</span></div>); })()}
               </div>
-              <div className="mt-2 grid gap-1">{annualWealthParts.map((part) => <div key={part.key} className="flex justify-between gap-2 text-[12px]"><span className="flex min-w-0 items-center gap-2"><i className="h-2.5 w-2.5 shrink-0 rounded-sm" style={{ backgroundColor: part.color }} /><span className={`truncate ${appTextMutedClass}`}>{part.label}</span></span><strong className={part.amount < 0 ? dangerValueClass : successValueClass}>{part.key === 'principal' ? formatMortgageOperatingAmount(part.amount) : part.key === 'appreciation' ? formatValuationAmount(part.amount) : formatOperatingAmount(part.amount)}</strong></div>)}</div>
+              <div className="mt-2 grid gap-1">{annualWealthParts.map((part) => <div key={part.key} className="flex justify-between gap-2 text-[12px]"><span className="flex min-w-0 items-center gap-2"><i className="h-2.5 w-2.5 shrink-0 rounded-sm" style={{ backgroundColor: part.color }} /><span className={`truncate ${appTextMutedClass}`}>{part.label}</span></span><strong className={part.amount < 0 ? dangerValueClass : successValueClass}>{formatPreciseAmount(part.amount, operatingCurrency, 'operating')}</strong></div>)}</div>
               <div className="mt-2 border-t border-slate-200 pt-2">{returnMetricRows.slice(2).map((metric) => <div key={metric.label} className="flex justify-between gap-2 py-0.5 text-[12px]"><span className={appTextMutedClass}>{metric.label}</span><strong className={metric.valueClass}>{metric.value}</strong></div>)}</div>
             </article>
           </section>
 
           <section className="property-finances-row property-finances-costs grid gap-3">
-            {[{ title: t('properties.labels.operatingExpenses'), rows: operatingExpenseRows, total: details.annualOperatingExpenses, icon: Coins, tone: 'amber' }, { title: t('properties.labels.insurance'), rows: insuranceRows, total: details.annualInsuranceExpenses, icon: Shield, tone: 'green' }].map((group) => { const Icon = group.icon; return <article key={group.title} className="property-finances-card min-w-0 p-3.5 sm:p-4"><header className="flex items-center justify-between gap-2"><h3 className={`text-sm font-bold ${appTextStrongClass}`}><Icon className="mr-1.5 inline h-4 w-4 text-blue-700" />{group.title}</h3><button type="button" onClick={() => onEdit(property, group.tone === 'amber' ? 'expenses' : 'insurance')} className="shrink-0 text-[14px] font-semibold text-blue-700">{t('propertiesUi.viewAll')} &gt;</button></header><div className="mt-1 divide-y divide-slate-200">{group.rows.map((row) => <div key={row.label} className="flex justify-between gap-2 py-1.5 text-[14px]"><span className={`truncate ${appTextMutedClass}`}>{row.label}</span><strong className={appTextStrongClass}>{row.value}</strong></div>)}</div><div className={`mt-1 flex justify-between gap-2 rounded-lg px-2.5 py-2 text-sm font-bold ${group.tone === 'amber' ? 'bg-amber-50 text-amber-900' : 'bg-emerald-50 finance-positive-value'}`}><span>{t('properties.labels.annualExpenses')}</span><span>{formatOperatingAmount(group.total)}</span></div></article>; })}
+            {[{ title: t('properties.labels.operatingExpenses'), rows: operatingExpenseRows, total: details.annualOperatingExpenses, icon: Coins, tone: 'amber' }, { title: t('properties.labels.insurance'), rows: insuranceRows, total: details.annualInsuranceExpenses, icon: Shield, tone: 'green' }].map((group) => { const Icon = group.icon; return <article key={group.title} className="property-finances-card min-w-0 p-3.5 sm:p-4"><header className="flex items-center justify-between gap-2"><h3 className={`text-sm font-bold ${appTextStrongClass}`}><Icon className="mr-1.5 inline h-4 w-4 text-blue-700" />{group.title}</h3><button type="button" onClick={() => onEdit(property, group.tone === 'amber' ? 'expenses' : 'insurance')} className="shrink-0 text-[14px] font-semibold text-blue-700">{t('propertiesUi.viewAll')} &gt;</button></header><div className="mt-1 divide-y divide-slate-200">{group.rows.map((row) => <div key={row.label} className="flex justify-between gap-2 py-1.5 text-[14px]"><span className={`truncate ${appTextMutedClass}`}>{row.label}{group.tone === 'amber' && row.label === t('properties.form.propertyManagement') && managementFeeUsesRateFallback ? <span className={`mt-0.5 block text-[11px] font-normal ${warningValueClass}`}>{isSpanish ? `Estimado con la tasa cargada (${formatPercentage(safeProperty.propertyManagementRate ?? 0)}); confirma el importe.` : `Estimated from the saved rate (${formatPercentage(safeProperty.propertyManagementRate ?? 0)}); confirm the amount.`}</span> : null}</span><strong className={appTextStrongClass}>{row.value}</strong></div>)}</div><div className={`mt-1 flex justify-between gap-2 rounded-lg px-2.5 py-2 text-sm font-bold ${group.tone === 'amber' ? 'bg-amber-50 text-amber-900' : 'bg-emerald-50 finance-positive-value'}`}><span>{t('properties.labels.annualExpenses')}</span><span>{formatOperatingAmount(group.total)}</span></div></article>; })}
           </section>
         </div>
       ) : null}
       {activeTab === 'mortgage' ? (
-        <div className="space-y-5 px-5 py-5">
+        <div className="grid grid-cols-1 items-start gap-4 px-5 py-5 xl:grid-cols-2">
           <div className="space-y-4">
             <div className={`${nestedPanelClass} px-4 py-4 sm:px-5 sm:py-5`}>
               <div className="flex items-start gap-3">
@@ -2619,7 +2715,7 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
                       </div>
                       <div className="flex items-center justify-between gap-3 py-3">
                         <p className={`text-[0.92rem] ${appTextMutedClass}`}>{t('mortgages.card.monthlyPayment')}</p>
-                        <p className={`text-[1.1rem] font-semibold tracking-[-0.04em] ${appTextStrongClass}`}>{formatMortgageOperatingAmount(details.monthlyMortgagePayment)}</p>
+                          <p className={`text-[1.1rem] font-semibold tracking-[-0.04em] ${appTextStrongClass}`}>{formatMortgageOperatingPreciseAmount(details.monthlyMortgagePayment)}</p>
                       </div>
                       <div className="flex items-center justify-between gap-3 py-3">
                         <p className={`text-[0.92rem] ${appTextMutedClass}`}>{t('properties.mortgageImpact.interestRate')}</p>
@@ -2657,13 +2753,13 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
                         <div className="rounded-[18px] border border-[rgba(15,23,42,0.06)] bg-white/75 px-4 py-3">
                           <p className={`text-[0.86rem] ${appTextMutedClass}`}>{t('properties.form.monthlyMortgageInterest')}</p>
                           <p className={`mt-1 text-[1.35rem] font-semibold tracking-[-0.04em] ${warningValueClass}`}>
-                            {formatMortgageOperatingAmount(details.monthlyMortgageInterest)}
+                            {formatMortgageOperatingPreciseAmount(monthlyMortgageSplit.interest)}
                           </p>
                         </div>
                         <div className="rounded-[18px] border border-[rgba(15,23,42,0.06)] bg-white/75 px-4 py-3">
                           <p className={`text-[0.86rem] ${appTextMutedClass}`}>{t('properties.mortgageImpact.monthlyPrincipal')}</p>
                           <p className={`mt-1 text-[1.35rem] font-semibold tracking-[-0.04em] ${successValueClass}`}>
-                            {formatMortgageOperatingAmount(details.monthlyPrincipalAmortized)}
+                            {formatMortgageOperatingPreciseAmount(monthlyMortgageSplit.principal)}
                           </p>
                         </div>
                       </div>
@@ -3128,15 +3224,14 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
               </p>
             </div>
 
-            <div className="mt-2 grid grid-cols-1 gap-1.5 xl:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)_auto_minmax(0,1fr)_auto_minmax(0,1fr)_auto_minmax(0,1.02fr)]">
-              {taxFlowCards.map((card, index) => {
+            <div className="mt-2 grid grid-cols-1 gap-1.5 xl:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)_auto_minmax(0,1fr)_auto_minmax(0,1fr)]">
+              {taxBaseCards.map((card, index) => {
                 const Icon = card.icon;
-                const isFinalCard = index === taxFlowCards.length - 1;
 
                 return (
                   <React.Fragment key={card.key}>
                     <div className={`rounded-[14px] border px-2.5 py-1.5 shadow-[0_12px_24px_-30px_rgba(15,23,42,0.2)] ${card.panelClass}`}>
-                      <div className={`inline-flex rounded-md bg-white/80 p-1.25 ${isFinalCard ? 'text-[var(--app-nav-active-fg)]' : card.labelToneClass}`}>
+                      <div className={`inline-flex rounded-md bg-white/80 p-1.25 ${card.labelToneClass}`}>
                         <Icon className="h-3 w-3" />
                       </div>
                       <p className={`mt-1 text-[9.5px] font-semibold uppercase tracking-[0.11em] leading-3 ${card.labelToneClass}`}>
@@ -3146,16 +3241,16 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
                         {card.value}
                       </p>
                       {card.subtext ? (
-                        <p className={`mt-0.5 text-[9.5px] font-medium leading-3 ${isFinalCard ? 'text-white/80' : appTextMutedClass}`}>
-                          {isFinalCard ? `${card.subtext} / month` : card.subtext}
+                        <p className={`mt-0.5 text-[9.5px] font-medium leading-3 ${appTextMutedClass}`}>
+                          {card.subtext}
                         </p>
                       ) : null}
                     </div>
 
-                    {index < taxFlowCards.length - 1 ? (
+                    {index < taxBaseCards.length - 1 ? (
                       <div className="hidden items-center justify-center xl:flex">
                         <span className={`text-[1.1rem] font-semibold ${appTextSoftClass}`}>
-                          {index === taxFlowCards.length - 2 ? '=' : '-'}
+                          {index === 0 ? '−' : index === 1 ? '=' : '→'}
                         </span>
                       </div>
                     ) : null}
@@ -3173,6 +3268,41 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
                   </p>
                 </div>
               ))}
+            </div>
+
+            <div className="mt-3 rounded-[14px] border border-[var(--app-border)] bg-white/80 px-3 py-3">
+              <div>
+                <p className={`text-[0.94rem] font-semibold tracking-[-0.03em] ${appTextStrongClass}`}>
+                  {taxSummaryLabels.cashflowBridgeTitle}
+                </p>
+                <p className={`mt-0.5 text-[12px] leading-4.5 ${appTextMutedClass}`}>
+                  {taxSummaryLabels.cashflowBridgeHelp}
+                </p>
+              </div>
+              <div className="mt-2 grid grid-cols-1 items-stretch gap-1.5 md:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)_auto_minmax(0,1fr)]">
+                {cashflowBridgeCards.map((card, index) => (
+                  <React.Fragment key={card.key}>
+                    <div className={`rounded-[14px] border px-3 py-2 ${card.panelClass}`}>
+                      <p className={`text-[9.5px] font-semibold uppercase tracking-[0.11em] leading-3 ${index === 2 ? 'text-white/80' : appTextMutedClass}`}>
+                        {card.label}
+                      </p>
+                      <p className={`mt-1 text-[1.22rem] font-semibold tracking-[-0.04em] leading-tight ${card.valueToneClass}`}>
+                        {card.value}
+                      </p>
+                      {card.subtext ? (
+                        <p className="mt-0.5 text-[10px] font-medium text-white/80">{card.subtext}</p>
+                      ) : null}
+                    </div>
+                    {index < cashflowBridgeCards.length - 1 ? (
+                      <div className="hidden items-center justify-center md:flex">
+                        <span className={`text-[1.1rem] font-semibold ${appTextSoftClass}`}>
+                          {index === 0 ? '−' : '='}
+                        </span>
+                      </div>
+                    ) : null}
+                  </React.Fragment>
+                ))}
+              </div>
             </div>
           </div>
 
@@ -3323,12 +3453,12 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
             ) : (
               <div className="mt-4 rounded-[22px] border border-dashed border-[var(--app-border)] bg-white px-4 py-5">
                 <p className={`text-sm font-medium ${appTextStrongClass}`}>
-                  {isSpanish ? 'No hay notas para esta propiedad' : 'No notes for this property yet'}
+                  {isSpanish ? 'Todavía no hay notas' : 'No notes yet'}
                 </p>
                 <p className={`mt-1 text-sm leading-6 ${appTextMutedClass}`}>
                   {isSpanish
-                    ? 'Mantuvimos esta seccion visible para que puedas anadir contexto aunque todavia no haya contenido.'
-                    : 'This section stays visible so you can add context even when nothing has been written yet.'}
+                    ? 'Agrega aquí detalles útiles sobre el inmueble o su gestión.'
+                    : 'Add useful details about the property or its management here.'}
                 </p>
               </div>
             )}

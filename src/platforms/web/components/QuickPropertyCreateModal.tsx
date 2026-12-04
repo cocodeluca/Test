@@ -276,8 +276,10 @@ export const QuickPropertyCreateModal: React.FC<QuickPropertyCreateModalProps> =
                   onChange={(event) => handleChange('estimatedPropertyValue', Number(event.target.value) || 0)}
                   placeholder={t('quickProperty.estimatedPropertyValuePlaceholder')}
                   className={inputClass}
-                  required
                 />
+                <p className={`mt-2 text-xs leading-5 ${appTextSoftClass}`}>
+                  {t('quickProperty.propertyValueHelp')}
+                </p>
               </div>
             </div>
           </section>
@@ -394,7 +396,18 @@ export const QuickPropertyCreateModal: React.FC<QuickPropertyCreateModalProps> =
               </div>
               <div className={`${appPanelClass} rounded-[24px] p-5`}>
                 <p className={`text-xs font-medium ${appTextSoftClass}`}>{t('quickProperty.reviewPropertyValue')}</p>
-                <p className={`mt-2 text-base font-semibold ${appTextStrongClass}`}>{propertyValue || 0}</p>
+                <p className={`mt-2 text-base font-semibold ${appTextStrongClass}`}>
+                  {new Intl.NumberFormat(settings.language === 'es' ? 'es-ES' : settings.language === 'pt' ? 'pt-PT' : 'en-US', {
+                    style: 'currency',
+                    currency: form.propertyValueCurrency,
+                    maximumFractionDigits: 0,
+                  }).format(propertyValue)}
+                </p>
+                {propertyValue <= 0 ? (
+                  <p className={`mt-2 text-xs leading-5 ${appTextSoftClass}`}>
+                    {t('quickProperty.reviewNoValuationHelp')}
+                  </p>
+                ) : null}
               </div>
               <div className={`${appPanelClass} rounded-[24px] p-5`}>
                 <p className={`text-xs font-medium ${appTextSoftClass}`}>{t('quickProperty.reviewMonthlyIncome')}</p>

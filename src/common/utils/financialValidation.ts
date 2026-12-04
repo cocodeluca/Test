@@ -106,16 +106,6 @@ export const getPropertyFinancialValidationIssues = (
     propertyNonNegativeFields
   );
 
-  if (property.purchasePrice !== undefined && property.purchasePrice <= 0) {
-    issues.push('purchasePrice must be greater than zero');
-  }
-  if (
-    property.currentEstimatedValue !== undefined &&
-    property.currentEstimatedValue <= 0
-  ) {
-    issues.push('currentEstimatedValue must be greater than zero');
-  }
-
   property.recurringExpenses?.forEach((expense, expenseIndex) => {
     issues.push(
       ...validateNonNegativeValue(
