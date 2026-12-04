@@ -15,6 +15,7 @@ import {
   BankConnection,
   BankTransaction,
   BankTransactionReconciliation,
+  BankTransactionClassificationRule,
   BankTransactionSyncState,
   InvestmentReport,
   InvestmentReportTemplate,
@@ -54,6 +55,7 @@ import {
 import { getPendingOnboardingStep } from '../../common/utils/onboarding';
 import { enrichOpportunity } from '../../common/utils/opportunities';
 import { enrichRehabProject } from '../../common/utils/rehabProjects';
+import { getBankReconciliationView, invalidateBankTransactionMatches } from '../../common/utils/bankReconciliation';
 import {
   createReportFromSource,
   defaultReportBranding,
@@ -83,8 +85,6 @@ import {
   getPortfolioAutosaveDecision,
   LocalAccountUser,
   makeUserSettingsStorageKey,
-  resetDemoAccountData,
-  importUserAccountBackup,
   saveUserRecoverySnapshot,
   DEMO_ACCOUNT_EMAIL,
   UserPortfolioData,
@@ -805,6 +805,7 @@ const WebAppShell = ({ user, portfolioHydration, onLogout }: WebAppShellProps) =
   const [bankTransactionReconciliations, setBankTransactionReconciliations] = useState<BankTransactionReconciliation[]>(
     initialPortfolioData.bankTransactionReconciliations ?? []
   );
+  const [bankTransactionRules, setBankTransactionRules] = useState<BankTransactionClassificationRule[]>(initialPortfolioData.bankTransactionRules ?? []);
   const [bankTransactionSyncStates, setBankTransactionSyncStates] = useState<BankTransactionSyncState[]>(
     initialPortfolioData.bankTransactionSyncStates ?? []
   );
@@ -1115,6 +1116,7 @@ const WebAppShell = ({ user, portfolioHydration, onLogout }: WebAppShellProps) =
   const effectiveCashAccounts = effectivePortfolio?.cashAccounts ?? cashAccounts;
   const effectiveBankConnections = effectivePortfolio?.bankConnections ?? bankConnections;
   const effectiveBankTransactions = effectivePortfolio?.bankTransactions ?? bankTransactions;
+  const effectiveBankTransactionRules = effectivePortfolio?.bankTransactionRules ?? bankTransactionRules;
   const effectiveBankTransactionReconciliations =
     effectivePortfolio?.bankTransactionReconciliations ?? bankTransactionReconciliations;
   const effectiveBankTransactionSyncStates =
@@ -1233,6 +1235,7 @@ const WebAppShell = ({ user, portfolioHydration, onLogout }: WebAppShellProps) =
       bankConnections,
       bankTransactions,
       bankTransactionReconciliations,
+      bankTransactionRules,
       bankTransactionSyncStates,
       investmentAccounts,
       opportunities,
@@ -1250,6 +1253,7 @@ const WebAppShell = ({ user, portfolioHydration, onLogout }: WebAppShellProps) =
       bankConnections,
       bankTransactions,
       bankTransactionReconciliations,
+      bankTransactionRules,
       bankTransactionSyncStates,
       cashAccounts,
       investmentAccounts,
@@ -1275,7 +1279,7 @@ const WebAppShell = ({ user, portfolioHydration, onLogout }: WebAppShellProps) =
   const [isPortfolioTransition, setIsPortfolioTransition] = useState(false);
   const portfolioTransitionRef = useRef(false);
   const [persistenceStatus, setPersistenceStatus] = useState<PersistenceStatus>('saved');
-  const persistence = useMemo(() => createPortfolioPersistence(user.id, setPersistenceStatus), [user.id]);
+  const persistence = useMemo(() => createPortfolioPersistence(user.id, setPersistenceStatus, portfolioHydration.revision), [user.id, portfolioHydration.revision]);
   const lastScheduledPortfolioSignatureRef = useRef<string | null>(null);
   const backupExportedAtRef = useRef(new Date().toISOString());
   const currentBackup = useMemo(
@@ -1373,8 +1377,57 @@ const WebAppShell = ({ user, portfolioHydration, onLogout }: WebAppShellProps) =
     });
   };
 
+  const commitReconciliationIntegrity = (next: {
+    properties?: Property[]; bankTransactions?: BankTransaction[];
+    rentPayments?: RentPayment[]; expensePayments?: ExpensePayment[];
+    expenseObligations?: ExpenseObligation[]; rentReceivables?: RentReceivable[];
+  }) => {
+    const portfolio = isDemoPreviewActive ? demoPreviewState?.portfolio : null;
+    const state = {
+      properties: next.properties ?? portfolio?.properties ?? properties,
+      bankTransactions: next.bankTransactions ?? portfolio?.bankTransactions ?? bankTransactions,
+      reconciliations: portfolio?.bankTransactionReconciliations ?? bankTransactionReconciliations,
+      rentPayments: next.rentPayments ?? portfolio?.rentPayments ?? rentPayments,
+      expensePayments: next.expensePayments ?? portfolio?.expensePayments ?? expensePayments,
+      expenseObligations: next.expenseObligations ?? portfolio?.expenseObligations ?? expenseObligations,
+      rentReceivables: next.rentReceivables ?? portfolio?.rentReceivables ?? rentReceivables,
+    };
+    const invalidIds = state.reconciliations.filter((item) => item.status === 'matched').flatMap((item) => {
+      const tx = state.bankTransactions.find((candidate) => candidate.id === item.bankTransactionId);
+      return !tx || getBankReconciliationView(tx, state.reconciliations, {
+        properties: state.properties, rentReceivables: state.rentReceivables,
+        rentPayments: state.rentPayments, expenseObligations: state.expenseObligations,
+        expensePayments: state.expensePayments, cashAccounts: portfolio?.cashAccounts ?? cashAccounts,
+        bankTransactions: state.bankTransactions,
+      }).status !== 'matched' ? [item.bankTransactionId] : [];
+    });
+    const result = invalidateBankTransactionMatches({ bankTransactionIds: invalidIds,
+      reconciliations: state.reconciliations, rentPayments: state.rentPayments,
+      expensePayments: state.expensePayments, expenseObligations: state.expenseObligations });
+    if (isDemoPreviewActive) {
+      setDemoPreviewState((current) => current ? { ...current, portfolio: { ...current.portfolio,
+        properties: state.properties, bankTransactions: state.bankTransactions,
+        bankTransactionReconciliations: result.reconciliations, rentPayments: result.rentPayments,
+        rentReceivables: state.rentReceivables,
+        expensePayments: result.expensePayments, expenseObligations: result.expenseObligations ?? state.expenseObligations } } : current);
+    } else {
+      setProperties(state.properties); setBankTransactions(state.bankTransactions);
+      setBankTransactionReconciliations(result.reconciliations); setRentPayments(result.rentPayments);
+      setRentReceivables(state.rentReceivables);
+      setExpensePayments(result.expensePayments); setExpenseObligations(result.expenseObligations ?? state.expenseObligations);
+    }
+  };
+
   const handleDeleteProperty = (propertyId: string) => {
     if (isDemoPreviewActive) {
+      const preview = demoPreviewState?.portfolio;
+      if (preview) commitReconciliationIntegrity({
+        properties: preview.properties.filter((property) => property.id !== propertyId),
+        rentReceivables: (preview.rentReceivables ?? []).filter((item) => item.propertyId !== propertyId),
+        rentPayments: (preview.rentPayments ?? []).filter((item) => item.propertyId !== propertyId),
+        expenseObligations: (preview.expenseObligations ?? []).filter((item) => item.propertyId !== propertyId),
+        expensePayments: (preview.expensePayments ?? []).filter((item) => item.propertyId !== propertyId),
+      });
       setDemoPreviewState((currentPreview) =>
         currentPreview
           ? {
@@ -1403,21 +1456,20 @@ const WebAppShell = ({ user, portfolioHydration, onLogout }: WebAppShellProps) =
       return;
     }
 
-    setProperties((currentProperties) =>
-      currentProperties.filter((property) => property.id !== propertyId)
-    );
+    const nextProperties = properties.filter((property) => property.id !== propertyId);
+    const nextRentPayments = rentPayments.filter((payment) => payment.propertyId !== propertyId);
+    const nextExpensePayments = expensePayments.filter((payment) => payment.propertyId !== propertyId);
+    const nextExpenseObligations = expenseObligations.filter((item) => item.propertyId !== propertyId);
+    commitReconciliationIntegrity({ properties: nextProperties, rentReceivables: rentReceivables.filter((item) => item.propertyId !== propertyId), rentPayments: nextRentPayments,
+      expensePayments: nextExpensePayments, expenseObligations: nextExpenseObligations });
     setMortgages((currentMortgages) =>
       currentMortgages.filter((mortgage) => mortgage.propertyId !== propertyId)
     );
     setRentReceivables((currentReceivables) =>
       currentReceivables.filter((receivable) => receivable.propertyId !== propertyId)
     );
-    setRentPayments((currentPayments) =>
-      currentPayments.filter((payment) => payment.propertyId !== propertyId)
-    );
     setPropertyExpenseRules((current) => current.filter((rule) => rule.propertyId !== propertyId));
-    setExpenseObligations((current) => current.filter((obligation) => obligation.propertyId !== propertyId));
-    setExpensePayments((current) => current.filter((payment) => payment.propertyId !== propertyId));
+    // Financial records and reconciliation updates were committed together above.
   };
 
   const handleAddMortgage = (mortgage: Mortgage) => {
@@ -1723,31 +1775,16 @@ const WebAppShell = ({ user, portfolioHydration, onLogout }: WebAppShellProps) =
     nextRentReceivables: RentReceivable[],
     nextRentPayments: RentPayment[]
   ) => {
-    if (isDemoPreviewActive) {
-      setDemoPreviewState((currentPreview) => currentPreview ? {
-        ...currentPreview,
-        portfolio: {
-          ...currentPreview.portfolio,
-          rentReceivables: nextRentReceivables,
-          rentPayments: nextRentPayments,
-        },
-      } : currentPreview);
-      return;
-    }
-    setRentReceivables(nextRentReceivables);
-    setRentPayments(nextRentPayments);
+    commitReconciliationIntegrity({ rentReceivables: nextRentReceivables, rentPayments: nextRentPayments });
   };
 
   const handleUpdatePropertyExpenses = (
     nextRules: PropertyExpenseRule[], nextObligations: ExpenseObligation[], nextPayments: ExpensePayment[]
   ) => {
-    if (isDemoPreviewActive) {
-      setDemoPreviewState((current) => current ? { ...current, portfolio: { ...current.portfolio, propertyExpenseRules: nextRules, expenseObligations: nextObligations, expensePayments: nextPayments } } : current);
-      return;
-    }
-    setPropertyExpenseRules(nextRules);
-    setExpenseObligations(nextObligations);
-    setExpensePayments(nextPayments);
+    if (isDemoPreviewActive) setDemoPreviewState((current) => current ? { ...current,
+      portfolio: { ...current.portfolio, propertyExpenseRules: nextRules } } : current);
+    else setPropertyExpenseRules(nextRules);
+    commitReconciliationIntegrity({ expenseObligations: nextObligations, expensePayments: nextPayments });
   };
 
   const handleUpdateInvestmentAccounts = (accounts: InvestmentAccount[]) => {
@@ -1789,14 +1826,7 @@ const WebAppShell = ({ user, portfolioHydration, onLogout }: WebAppShellProps) =
   };
 
   const handleUpdateBankTransactions = (transactions: BankTransaction[]) => {
-    if (isDemoPreviewActive) {
-      setDemoPreviewState((currentPreview) => currentPreview ? {
-        ...currentPreview,
-        portfolio: { ...currentPreview.portfolio, bankTransactions: transactions },
-      } : currentPreview);
-      return;
-    }
-    setBankTransactions(transactions);
+    commitReconciliationIntegrity({ bankTransactions: transactions });
   };
 
   const handleUpdateBankTransactionReconciliations = (reconciliations: BankTransactionReconciliation[]) => {
@@ -1808,6 +1838,14 @@ const WebAppShell = ({ user, portfolioHydration, onLogout }: WebAppShellProps) =
       return;
     }
     setBankTransactionReconciliations(reconciliations);
+  };
+
+  const handleUpdateBankTransactionRules = (rules: BankTransactionClassificationRule[]) => {
+    if (isDemoPreviewActive) {
+      setDemoPreviewState(current => current ? { ...current, portfolio: { ...current.portfolio, bankTransactionRules: rules } } : current);
+      return;
+    }
+    setBankTransactionRules(rules);
   };
 
   const handleUpdateBankTransactionSyncStates = (states: BankTransactionSyncState[]) => {
@@ -1905,7 +1943,7 @@ const WebAppShell = ({ user, portfolioHydration, onLogout }: WebAppShellProps) =
 
   const handleImportBackup = async (backup: import('./services/localAccountStore').UserAccountBackup) => {
     await runPortfolioTransition(async () => {
-      await importUserAccountBackup(user, backup);
+      await persistence.restore(user, backup);
       window.location.reload();
     });
   };
@@ -1917,13 +1955,14 @@ const WebAppShell = ({ user, portfolioHydration, onLogout }: WebAppShellProps) =
   const handleRestoreBackupFromServer = async () => {
     await runPortfolioTransition(async () => {
       const result = await loadBackupFromServer();
-      await importUserAccountBackup(user, result.payload);
+      await persistence.restore(user, result.payload);
       window.location.reload();
     });
   };
 
   const handleResetDemoData = async () => {
-    const result = await resetDemoAccountData(user, {
+    await runPortfolioTransition(async () => {
+    const result = await persistence.resetDemo(user, {
       properties: [],
       mortgages: [],
       cashAccounts: [],
@@ -1944,11 +1983,15 @@ const WebAppShell = ({ user, portfolioHydration, onLogout }: WebAppShellProps) =
     if (result.reset) {
       window.location.reload();
     }
+    });
   };
 
   const handleLogoutWithDebug = () => {
     setPersistenceStatus('saving');
-    void runPortfolioTransition(() => onLogout(currentBackup)).catch(() => setPersistenceStatus('error'));
+    void runPortfolioTransition(async () => {
+      await persistence.save(currentBackup.portfolio);
+      await onLogout(currentBackup);
+    }).catch((error) => setPersistenceStatus(error?.name === 'AccountSnapshotConflictError' ? 'conflict' : 'error'));
   };
 
   const syncInvestmentAccount = useCallback(async (accountId: string) => {
@@ -2049,7 +2092,7 @@ const WebAppShell = ({ user, portfolioHydration, onLogout }: WebAppShellProps) =
   // A passive effect leaves a refresh-sized gap where React has the property but
   // IndexedDB still has the previous snapshot.
   useLayoutEffect(() => {
-    if (!canAutoWrite || portfolioTransitionRef.current) {
+    if (!canAutoWrite || portfolioTransitionRef.current || persistenceStatus === 'conflict') {
       tracePortfolioPersistence('autosave:blocked', {
         userId: user.id,
         accountId: user.id,
@@ -2104,6 +2147,7 @@ const WebAppShell = ({ user, portfolioHydration, onLogout }: WebAppShellProps) =
     currentPortfolioSignature,
     canAutoWrite,
     persistence,
+    persistenceStatus,
     isBootSettled,
     portfolioHydration,
     properties,
@@ -2963,7 +3007,7 @@ const WebAppShell = ({ user, portfolioHydration, onLogout }: WebAppShellProps) =
           </div>
         )}
         <div role={persistenceStatus === 'error' ? 'alert' : 'status'} className="fixed bottom-3 right-3 z-[100] max-w-lg rounded-lg bg-white px-4 py-2 text-sm text-slate-900 shadow dark:bg-slate-800 dark:text-white">
-          {persistenceStatus === 'error' ? t('persistence.error') : persistenceStatus === 'saving' ? t('persistence.saving') : t('persistence.saved')}
+          {persistenceStatus === 'conflict' ? <><div role="alert">This portfolio changed in another tab. Autosave is paused; your edits are still here.</div><button className="mr-3 underline" onClick={handleExportBackup}>Export pending edits</button><button className="underline" onClick={() => { if (window.confirm('Reload the latest saved portfolio? Your current unsaved edits will be discarded. Export them first if needed.')) window.location.reload(); }}>Reload latest</button></> : persistenceStatus === 'error' ? t('persistence.error') : persistenceStatus === 'saving' ? t('persistence.saving') : t('persistence.saved')}
           {persistenceStatus === 'error' && <button className="ml-3 underline" onClick={() => { void persistence.save(currentPortfolioData).catch(() => undefined); }}>{t('persistence.retry')}</button>}
         </div>
         <SectionCrashBoundary sectionName="provider tree">
@@ -3010,6 +3054,7 @@ const WebAppShell = ({ user, portfolioHydration, onLogout }: WebAppShellProps) =
                     effectiveBankConnections={effectiveBankConnections}
                     effectiveBankTransactions={effectiveBankTransactions}
                     effectiveBankTransactionReconciliations={effectiveBankTransactionReconciliations}
+                    effectiveBankTransactionRules={effectiveBankTransactionRules}
                     effectiveBankTransactionSyncStates={effectiveBankTransactionSyncStates}
                     effectiveInvestmentAccounts={effectiveInvestmentAccounts}
                     effectiveOpportunities={effectiveOpportunities}
@@ -3029,6 +3074,7 @@ const WebAppShell = ({ user, portfolioHydration, onLogout }: WebAppShellProps) =
                     onUpdateBankConnections={handleUpdateBankConnections}
                     onUpdateBankTransactions={handleUpdateBankTransactions}
                     onUpdateBankTransactionReconciliations={handleUpdateBankTransactionReconciliations}
+                    onUpdateBankTransactionRules={handleUpdateBankTransactionRules}
                     onUpdateBankTransactionSyncStates={handleUpdateBankTransactionSyncStates}
                     onUpdateInvestmentAccounts={handleUpdateInvestmentAccounts}
                     onConnectEtoroAccount={connectEtoroAccount}

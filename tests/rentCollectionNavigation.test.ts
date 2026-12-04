@@ -24,7 +24,8 @@ test('due-day CTAs target Properties and the Lease & Tenancy editor for the firs
   const properties = readFileSync('src/platforms/web/pages/PropertiesPage.tsx', 'utf8');
   const renderer = readFileSync('src/platforms/web/components/AppPageRenderer.tsx', 'utf8');
 
-  assert.match(rentCollection, /const openDueDaySetup = \(\) => onOpenProperties/);
+  assert.match(rentCollection, /const openDueDaySetupFor = \(propertyId: string\) => onOpenProperties/);
+  assert.match(rentCollection, /openDueDaySetupFor\(property\.id\)/);
   assert.match(rentCollection, /onClick=\{openDueDaySetup\}/);
   assert.match(app, /setPropertiesNavigationTarget\(propertyId && setup \? \{ propertyId, section: 'lease-tenancy'/);
   assert.match(app, /setCurrentPage\('properties'\)/);

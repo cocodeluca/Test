@@ -109,7 +109,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     >
       <div className={`border-b px-4 py-3 ${appBorderClass}`}>
         <div className="flex items-center gap-2.5">
-          <div className="flex h-10 w-10 items-center justify-center rounded-[15px] border border-[rgba(24,34,52,0.14)] bg-white text-[var(--app-nav-active-fg)]">
+          <div className="flex h-10 w-10 items-center justify-center rounded-[15px] border border-white/20 bg-[#233b59] text-slate-50">
             <Home className="h-[18px] w-[18px]" strokeWidth={1.8} />
           </div>
           <div className="min-w-0">
@@ -155,7 +155,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       className={`group flex w-full items-center gap-2.5 rounded-[14px] px-3 py-2 text-left transition-all duration-200 ${
                         isActive
                           ? `${appNavActiveClass}`
-                          : `${appNavIdleClass} border border-transparent bg-transparent shadow-none hover:border-transparent`
+                          : `${appNavIdleClass} bg-transparent shadow-none`
                       } ${
                         tutorialTargetId ===
                         (item.id === 'properties'

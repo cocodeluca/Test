@@ -34,6 +34,7 @@ const propertyMetric = (
     monthlyExpenses,
     totalMonthlyExpenses = monthlyExpenses,
     netMonthlyCashflow = monthlyRent - monthlyExpenses,
+  actualTrailing12MonthsExpenses = monthlyExpenses * 12,
     currentEstimatedValue = 100_000,
     investedCapital = currentEstimatedValue,
     ownCapitalInvestedStatus,
@@ -44,6 +45,7 @@ const propertyMetric = (
     monthlyExpenses: number;
     totalMonthlyExpenses?: number;
     netMonthlyCashflow?: number;
+    actualTrailing12MonthsExpenses?: number;
     currentEstimatedValue?: number;
     investedCapital?: number;
     ownCapitalInvestedStatus?: PropertyMetrics['ownCapitalInvestedStatus'];
@@ -64,7 +66,7 @@ const propertyMetric = (
   equityPercentage: 100,
   annualRentalIncome: monthlyRent * 12,
   totalAnnualExpenses: monthlyExpenses * 12,
-  actualTrailing12MonthsExpenses: monthlyExpenses * 12,
+  actualTrailing12MonthsExpenses,
   projectedNext12MonthsExpenses: monthlyExpenses * 12,
   monthlyExpensesEquivalent: monthlyExpenses,
   totalMonthlyExpenses,
@@ -134,6 +136,94 @@ test('only a confirmed one-off payment changes its property and month once, with
     before.operating.noi.value);
   assert.equal(buildPropertiesOnlyDashboardViewModel({ ...base, expenseObligations: [obligation],
     expensePayments: [] }).operating.noi.value, before.operating.noi.value);
+});
+
+test('unknown one-off treatment changes after-tax cashflow but provides no automatic deduction', () => {
+  const base = {
+    properties: [property('one', 'occupied')],
+    propertyMetrics: [propertyMetric('one', { monthlyRent: 1000, monthlyExpenses: 100 })],
+    cashAccounts: [], alerts: [], debtPaydown,
+    valuationDisplayCurrency: 'EUR' as const, operatingDisplayCurrency: 'EUR' as const,
+    fxRates: { EUR: 1 }, asOfMonth: '2026-09', monthlyAfterTaxCashflow: 425,
+  };
+  const obligation = { id: 'one-off', propertyId: 'one', expenseRuleId: 'one-time-rule', category: 'MAINTENANCE' as const,
+    label: 'Repair', dueDate: '2026-09-03', expectedAmount: 75, currency: 'EUR' as const };
+  const payment = { id: 'one-off-payment', propertyId: 'one', paidDate: '2026-09-03', amount: 100,
+    currency: 'EUR' as const, source: 'manual' as const, allocations: [{ obligationId: obligation.id, amount: 75 }] };
+  const oneTimeRule = { id: 'one-time-rule', propertyId: 'one', category: 'MAINTENANCE' as const, label: 'Repair',
+    amount: 75, currency: 'EUR' as const, frequency: 'ONE_TIME' as const, startDate: '2026-09-03',
+    trackingStartDate: '2026-09-03', dueDay: 3, isActive: true };
+  const result = buildPropertiesOnlyDashboardViewModel({ ...base, expenseRules: [oneTimeRule], expenseObligations: [obligation], expensePayments: [payment] });
+  assert.equal(result.properties[0].monthlyNetCashflow, 825);
+  assert.equal(result.operating.afterTaxMonthlyCashflow.value, 350);
+  assert.equal(result.operating.afterTaxMonthlyCashflow.coverage.status, 'incomplete');
+  assert.equal(buildPropertiesOnlyDashboardViewModel({ ...base, monthlyAfterTaxCashflow: null,
+    expenseRules: [oneTimeRule], expenseObligations: [obligation], expensePayments: [payment] })
+    .operating.afterTaxMonthlyCashflow.coverage.status, 'incomplete');
+  const nonDeductible = buildPropertiesOnlyDashboardViewModel({ ...base, expenseRules: [oneTimeRule],
+    expenseObligations: [{ ...obligation, taxTreatment: 'non-deductible' }], expensePayments: [payment] });
+  assert.equal(nonDeductible.operating.afterTaxMonthlyCashflow.value, 350);
+  assert.equal(nonDeductible.operating.afterTaxMonthlyCashflow.coverage.status, 'available');
+});
+
+test('deductible one-off treatment adds only the existing jurisdiction tax benefit to after-tax cashflow', () => {
+  const rentalProperty = { ...property('one', 'occupied'), monthlyRent: 1000, annualRent: 12_000,
+    leases: [{ id: 'lease', name: 'Lease', startDate: '2020-01-01', monthlyRent: 1000, monthlyRentCurrency: 'EUR',
+      rentUpdateRule: { type: 'no-automatic-update', frequency: 'yearly', baseRent: 1000 }, adjustmentHistory: [], active: true }],
+    spainRentalType: 'long-term', spainEstimatedMarginalTaxRate: 20 } as Property;
+  const base = {
+    properties: [rentalProperty],
+    propertyMetrics: [propertyMetric('one', { monthlyRent: 1000, monthlyExpenses: 100 })],
+    cashAccounts: [], alerts: [], debtPaydown, valuationDisplayCurrency: 'EUR' as const,
+    operatingDisplayCurrency: 'EUR' as const, fxRates: { EUR: 1 }, asOfMonth: '2026-09',
+    monthlyAfterTaxCashflow: 425,
+    expenseObligations: [{ id: 'one-off', propertyId: 'one', isOneTime: true, category: 'MAINTENANCE' as const,
+      label: 'Repair', dueDate: '2026-09-03', expectedAmount: 75, currency: 'EUR' as const, taxTreatment: 'deductible' as const }],
+    expensePayments: [{ id: 'one-off-payment', propertyId: 'one', paidDate: '2026-09-03', amount: 75,
+      currency: 'EUR' as const, source: 'manual' as const, allocations: [{ obligationId: 'one-off', amount: 75 }] }],
+  };
+  const result = buildPropertiesOnlyDashboardViewModel(base);
+  assert.ok(result.operating.afterTaxMonthlyCashflow.value! > 350);
+  assert.ok(result.operating.afterTaxMonthlyCashflow.value! < 425);
+  assert.equal(result.operating.afterTaxMonthlyCashflow.coverage.status, 'available');
+});
+
+test('actual trailing expenses merge canonical allocations and deduplicate only explicit legacy links', () => {
+  const paymentDate = '2026-09-03';
+  const legacyExpense = {
+    id: 'legacy-maintenance', expenseType: 'maintenance' as const, label: 'Repairs', country: 'Spain',
+    billingFrequency: 'monthly' as const, lastKnownAmount: 100, lastPaymentDate: paymentDate,
+    projectionMode: 'fixed-amount' as const, paymentHistory: [{ id: 'legacy-payment', paymentDate, coveredPeriod: '', amount: 100 }],
+  };
+  const base = {
+    properties: [{ ...property('one', 'occupied'), recurringExpenses: [legacyExpense] }],
+    propertyMetrics: [propertyMetric('one', { monthlyRent: 1000, monthlyExpenses: 100, actualTrailing12MonthsExpenses: 100 })],
+    cashAccounts: [], alerts: [], debtPaydown, valuationDisplayCurrency: 'EUR' as const,
+    operatingDisplayCurrency: 'EUR' as const, fxRates: { EUR: 1 }, asOfMonth: '2026-09',
+    asOfDate: new Date('2026-09-10T12:00:00'),
+    expenseObligations: [{ id: 'rule-period', propertyId: 'one', expenseRuleId: 'rule', category: 'MAINTENANCE' as const,
+      label: 'Maintenance', dueDate: paymentDate, expectedAmount: 100, currency: 'EUR' as const }],
+  };
+  const payment = { id: 'canonical', propertyId: 'one', paidDate: paymentDate, amount: 120, currency: 'EUR' as const,
+    source: 'manual' as const, allocations: [{ obligationId: 'rule-period', amount: 120, legacyPaymentHistoryId: 'legacy-payment' }] };
+  const linked = buildPropertiesOnlyDashboardViewModel({ ...base, expensePayments: [payment] });
+  assert.equal(linked.properties[0].actualTrailing12MonthsExpenses, 120);
+  assert.equal(linked.properties[0].ambiguousExpensePaymentOverlap, false);
+  const noRecordedPayments = buildPropertiesOnlyDashboardViewModel({
+    ...base,
+    properties: [property('one', 'occupied')],
+    propertyMetrics: [propertyMetric('one', { monthlyRent: 1000, monthlyExpenses: 100, actualTrailing12MonthsExpenses: 999 })],
+    expenseObligations: [],
+    expensePayments: [],
+  });
+  assert.equal(noRecordedPayments.properties[0].actualTrailing12MonthsExpenses, 0);
+  assert.equal(noRecordedPayments.operating.actualExpenseHistoryCoverage, 'incomplete');
+  const ambiguous = buildPropertiesOnlyDashboardViewModel({ ...base, expensePayments: [{
+    ...payment, allocations: [{ obligationId: 'rule-period', amount: 100 }], amount: 100,
+  }] });
+  assert.equal(ambiguous.properties[0].actualTrailing12MonthsExpenses, 200);
+  assert.equal(ambiguous.properties[0].ambiguousExpensePaymentOverlap, true);
+  assert.equal(ambiguous.operating.actualExpenseHistoryCoverage, 'incomplete');
 });
 
 test('derives operating KPIs and table totals from the exact same converted rows', () => {

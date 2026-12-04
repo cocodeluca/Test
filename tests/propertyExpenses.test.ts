@@ -5,7 +5,7 @@ import { calculatePropertyFinancials } from '../src/common/utils/calculations';
 import { generatePortfolioAlerts } from '../src/common/utils/alerts';
 import {
   buildExpenseObligationViews, createManualExpensePayment, deriveExpenseObligationStatus,
-  generateExpenseObligations, makeExpenseObligationId, resolveExpenseRuleAmount, summarizePropertyExpenses,
+  createOneTimeExpenseObligation, generateExpenseObligations, makeExpenseObligationId, resolveExpenseRuleAmount, summarizePropertyExpenses,
 } from '../src/common/utils/propertyExpenses';
 
 const property = (overrides: Partial<Property> = {}) => ({ id: 'property-1', name: 'Málaga', city: 'Málaga', country: 'Spain', currency: 'EUR', operatingCurrency: 'EUR', communityMonthly: 51, communityAnnual: 612, annualCommunityFees: 612, ...overrides } as Property);
@@ -23,6 +23,18 @@ test('generates quarterly, annual and one-time occurrences', () => {
   assert.deepEqual(generateExpenseObligations([rule('QUARTERLY')], [property()], [], { throughDate: '2026-12-31' }).map((x) => x.dueDate), ['2026-01-05','2026-04-05','2026-07-05','2026-10-05']);
   assert.deepEqual(generateExpenseObligations([rule('ANNUAL')], [property()], [], { throughDate: '2027-12-31' }).map((x) => x.dueDate), ['2026-02-05','2027-02-05']);
   assert.deepEqual(generateExpenseObligations([rule('ONE_TIME', { startDate: '2026-11-15', trackingStartDate: '2026-01-01' })], [property()], [], { throughDate: '2026-12-31' }).map((x) => x.dueDate), ['2026-11-15']);
+});
+
+test('expense obligations default tax treatment to unknown and preserve explicit rule treatment', () => {
+  const oneTime = generateExpenseObligations([rule('ONE_TIME', { startDate: '2026-11-15', trackingStartDate: '2026-01-01' })],
+    [property()], [], { throughDate: '2026-12-01' })[0];
+  assert.equal(oneTime.taxTreatment, 'unknown');
+  assert.equal(oneTime.isOneTime, true);
+  const deductible = generateExpenseObligations([rule('ONE_TIME', { id: 'deductible-rule', taxTreatment: 'deductible', startDate: '2026-11-15', trackingStartDate: '2026-01-01' })],
+    [property()], [], { throughDate: '2026-12-01' })[0];
+  assert.equal(deductible.taxTreatment, 'deductible');
+  assert.equal(createOneTimeExpenseObligation({ propertyId: 'property-1', category: 'OTHER', label: 'Repair',
+    expectedAmount: 10, currency: 'EUR', dueDate: '2026-11-15' }).taxTreatment, 'unknown');
 });
 
 test('respects rule start, end and explicit tracking-start boundaries', () => {

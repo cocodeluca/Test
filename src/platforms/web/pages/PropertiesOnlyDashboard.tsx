@@ -15,7 +15,7 @@ import {
   WalletCards,
 } from 'lucide-react';
 import { Cell, Pie, PieChart, ResponsiveContainer } from 'recharts';
-import type { CashAccount, ExpenseObligation, ExpensePayment, Mortgage, Property, RentPayment, RentReceivable } from '../../../common/types';
+import type { CashAccount, ExpenseObligation, ExpensePayment, Mortgage, Property, PropertyExpenseRule, RentPayment, RentReceivable } from '../../../common/types';
 import type { DisplayCurrency } from '../../../common/types/settings';
 import type { PortfolioAlert } from '../../../common/utils/alerts';
 import { generatePortfolioAlerts } from '../../../common/utils/alerts';
@@ -58,6 +58,7 @@ interface PropertiesOnlyDashboardProps {
   onOpenRentCollection: () => void;
   expenseObligations: ExpenseObligation[];
   expensePayments: ExpensePayment[];
+  expenseRules?: PropertyExpenseRule[];
   onOpenExpenses: () => void;
 }
 
@@ -94,12 +95,14 @@ const CoverageNote: React.FC<{
         covered: coverage.coveredCount,
         total: coverage.totalCount,
       })
-    : t('dashboardUi.propertiesOnly.coverageUnavailable');
+    : coverage.status === 'incomplete'
+      ? t('dashboardUi.propertiesOnly.coverageIncomplete')
+      : t('dashboardUi.propertiesOnly.coverageUnavailable');
 
   return (
     <p
       className={`mt-2 flex items-center gap-1.5 text-[12px] font-medium ${
-        coverage.status === 'partial' ? 'text-amber-700' : 'text-rose-700'
+        coverage.status === 'partial' || coverage.status === 'incomplete' ? 'text-amber-700' : 'text-rose-700'
       }`}
       data-fx-coverage={coverage.status}
     >
@@ -592,6 +595,7 @@ export const PropertiesOnlyDashboard: React.FC<PropertiesOnlyDashboardProps> = (
   onOpenRentCollection,
   expenseObligations,
   expensePayments,
+  expenseRules = [],
   onOpenExpenses,
 }) => {
   const { settings, t } = useSettings();
@@ -661,8 +665,10 @@ export const PropertiesOnlyDashboard: React.FC<PropertiesOnlyDashboardProps> = (
     () => buildPropertiesOnlyDashboardViewModel({
       properties,
       propertyMetrics,
+      mortgages,
       expenseObligations,
       expensePayments,
+      expenseRules,
       cashAccounts,
       alerts,
       debtPaydown,
@@ -677,11 +683,13 @@ export const PropertiesOnlyDashboard: React.FC<PropertiesOnlyDashboardProps> = (
       debtPaydown,
       expenseObligations,
       expensePayments,
+      expenseRules,
       fxSnapshot,
       monthlyAfterTaxCashflow,
       operatingDisplayCurrency,
       properties,
       propertyMetrics,
+      mortgages,
       valuationDisplayCurrency,
     ]
   );
@@ -764,6 +772,18 @@ export const PropertiesOnlyDashboard: React.FC<PropertiesOnlyDashboardProps> = (
           toneClassName={(viewModel.operating.netMonthlyCashflow.value ?? 0) >= 0 ? dashboardMetricToneClass.success : dashboardMetricToneClass.danger}
           iconClassName={(viewModel.operating.netMonthlyCashflow.value ?? 0) >= 0 ? successIconClassName : warningIconClassName}
           badge={<PropertiesOnlyCashflowMarginBadge netMonthlyCashflow={viewModel.operating.netMonthlyCashflow.value} grossRent={viewModel.operating.grossRent.value} t={t} />}
+          t={t}
+        />
+        <MetricCard
+          title={t('dashboardUi.propertiesOnly.actualExpensesTitle')}
+          description={t(viewModel.properties.some((row) => row.ambiguousExpensePaymentOverlap)
+            ? 'dashboardUi.propertiesOnly.actualExpensesAmbiguousDescription'
+            : 'dashboardUi.propertiesOnly.actualExpensesDescription')}
+          amount={viewModel.operating.actualTrailing12MonthsExpenses}
+          currency={viewModel.operatingDisplayCurrency}
+          icon={<Coins className="h-5 w-5" />}
+          metricId="actual-trailing-12-month-expenses"
+          iconClassName={expensesIconClassName}
           t={t}
         />
         <MetricCard

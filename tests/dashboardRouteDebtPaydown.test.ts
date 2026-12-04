@@ -34,7 +34,8 @@ test('properties-only dashboard receives real data and keeps its presentation is
   const topRowStart = propertiesOnlySource.indexOf('properties-only-kpi-grid');
   const topRowEnd = propertiesOnlySource.indexOf('</section>', topRowStart);
   const topRow = propertiesOnlySource.slice(topRowStart, topRowEnd);
-  assert.equal((topRow.match(/<MetricCard/g) ?? []).length, 5);
+  assert.equal((topRow.match(/<MetricCard/g) ?? []).length, 6);
+  assert.match(topRow, /metricId="actual-trailing-12-month-expenses"/);
   assert.doesNotMatch(topRow, /ownCapitalInvested/);
 
   const secondRowStart = propertiesOnlySource.indexOf('properties-only-summary-grid');

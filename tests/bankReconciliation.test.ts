@@ -4,27 +4,34 @@ import { IDBFactory } from 'fake-indexeddb';
 import { mockProperties } from '../src/common/data/mockData';
 import type {
   BankTransaction,
+  BankTransactionClassificationRule,
   BankTransactionReconciliation,
   ExpenseObligation,
   RentReceivable,
 } from '../src/common/types';
 import {
   applyBankTransactionLifecycleToReconciliation,
+  applySelectedHistoricalClassification,
   categorizeBankTransaction,
   confirmBankTransactionMatch,
   getBankReconciliationView,
+  findBankTransactionDuplicateCandidates,
+  getExplicitRentPeriod,
+  resolveBankTransactionDuplicate,
   ignoreBankTransaction,
+  invalidateBankTransactionMatches,
   suggestBankTransactionMatch,
   unmatchBankTransaction,
   type BankReconciliationContext,
 } from '../src/common/utils/bankReconciliation';
+import { deriveBankReconciliationTargets } from '../src/common/utils/bankReconciliationTargets';
 import {
   applyBankTransactionProviderLifecycle,
   upsertBankTransactions,
 } from '../src/common/utils/bankTransactions';
-import { createLinkedCashAccount } from '../src/common/utils/cashAccounts';
+import { createLinkedCashAccount, findCashAccountDuplicateCandidates, isActiveCashAccountIncludedInPortfolio } from '../src/common/utils/cashAccounts';
 import { buildExpenseObligationViews } from '../src/common/utils/propertyExpenses';
-import { buildRentReceivableViews } from '../src/common/utils/rentCollection';
+import { buildRentReceivableViews, summarizeRentPeriod } from '../src/common/utils/rentCollection';
 import {
   emptyPortfolioData,
   loadUserPortfolio,
@@ -70,6 +77,269 @@ const transaction = (overrides: Partial<BankTransaction> = {}): BankTransaction 
   updatedAt: '2026-09-16T10:00:00.000Z',
   syncedAt: '2026-09-16T10:00:00.000Z',
   ...overrides,
+});
+
+test('explicit rent period resolves late payments and rejects a different period', () => {
+  const late = transaction({ bookingDate: '2026-10-20', description: 'Rent 2026-09 Central Apartment' });
+  assert.equal(getExplicitRentPeriod(late), '2026-09');
+  assert.equal(getExplicitRentPeriod(transaction({ description: 'Alquiler 09/2026 Central Apartment' })), '2026-09');
+  const match = suggestBankTransactionMatch(late, context({ today: new Date('2026-10-20T12:00:00Z') }));
+  assert.equal(match?.targetId, receivable.id);
+  const confirmed = confirmBankTransactionMatch({ transaction: late, targetType: 'rent-receivable',
+    targetId: receivable.id, reconciliations: [], context: context({ today: new Date('2026-10-20T12:00:00Z') }) });
+  assert.ok(confirmed);
+  assert.equal(buildRentReceivableViews(confirmed.rentReceivables, confirmed.rentPayments, [property])[0].outstandingAmount, 0);
+  const wrong = transaction({ description: 'Rent 2026-08 Central Apartment' });
+  assert.equal(confirmBankTransactionMatch({ transaction: wrong, targetType: 'rent-receivable', targetId: receivable.id,
+    reconciliations: [], context: context(), manualPeriodSelection: true }), null);
+  const ambiguous = transaction({ description: 'Rent 2026-08 and rent 2026-09 Central Apartment' });
+  assert.equal(suggestBankTransactionMatch(ambiguous, context()), null);
+  assert.equal(confirmBankTransactionMatch({ transaction: ambiguous, targetType: 'rent-receivable', targetId: receivable.id,
+    reconciliations: [], context: context(), manualPeriodSelection: true }), null);
+  const inactive = { ...property, leases: [{ id: receivable.leaseId, active: false, startDate: '2026-01-01',
+    monthlyRent: 1450, rentDueDay: 5 }], activeLeaseId: receivable.leaseId } as typeof property;
+  assert.equal(confirmBankTransactionMatch({ transaction: late, targetType: 'rent-receivable', targetId: receivable.id,
+    reconciliations: [], context: context({ properties: [inactive] }), manualPeriodSelection: true }), null);
+});
+
+test('manual statement allocation can create a verified historical lease month and keeps receipt date', () => {
+  const historicalContext = context({
+    rentReceivables: [],
+    properties: [{ ...property, leases: [{ ...property.leases![0], id: receivable.leaseId,
+      startDate: '2026-06-01', endDate: '2026-12-31', monthlyRent: 1450, rentDueDay: 5,
+      rentTrackingStartDate: '2026-09-01', active: true }] }],
+    today: new Date('2026-09-30T12:00:00Z'),
+  });
+  const historical = deriveBankReconciliationTargets(historicalContext, { includeHistoricalLeasePeriods: true })
+    .rentReceivables.find(item => item.period === '2026-08');
+  assert.ok(historical, 'valid lease month before rent tracking start is available for manual review');
+  const tx = transaction({ bookingDate: '2026-09-12', amount: historical.expectedAmount,
+    description: 'Alquiler Agosto Central Apartment' });
+  const result = confirmBankTransactionMatch({ transaction: tx, targetType: 'rent-receivable',
+    targetId: historical.id, reconciliations: [], context: historicalContext, manualPeriodSelection: true });
+  assert.ok(result);
+  assert.equal(result.rentPayments[0].receivedDate, '2026-09-12');
+  assert.equal(result.rentReceivables.find(item => item.id === historical.id)?.period, '2026-08');
+  assert.equal(result.rentPayments[0].allocations[0].receivableId, historical.id);
+});
+
+test('manual period choice preserves partial balance and links a matching manual payment', () => {
+  const late = transaction({ bookingDate: '2026-10-20', amount: 800, description: 'Tenant transfer' });
+  const manual = { id: 'manual-late', propertyId: property.id, leaseId: receivable.leaseId,
+    receivedDate: '2026-10-19', amount: 800, currency: 'EUR' as const, source: 'manual' as const,
+    allocations: [{ receivableId: receivable.id, amount: 800 }] };
+  const base = context({ rentPayments: [manual], today: new Date('2026-10-20T12:00:00Z') });
+  const linked = confirmBankTransactionMatch({ transaction: late, targetType: 'rent-receivable', targetId: receivable.id,
+    reconciliations: [], context: base, manualPeriodSelection: true });
+  assert.ok(linked);
+  assert.deepEqual(linked.rentPayments, [manual]);
+  assert.equal(linked.reconciliations[0].paymentLinkType, 'linked-manual');
+  assert.equal(buildRentReceivableViews(linked.rentReceivables, linked.rentPayments, [property])[0].outstandingAmount, 650);
+  const second = confirmBankTransactionMatch({ transaction: late, targetType: 'rent-receivable', targetId: receivable.id,
+    reconciliations: linked.reconciliations, context: { ...base, rentPayments: linked.rentPayments }, manualPeriodSelection: true });
+  assert.deepEqual(second?.rentPayments, [manual]);
+});
+
+test('classified rent without an automatic match can be assigned to a selected period once', () => {
+  const tx = transaction({ bookingDate: '2026-10-20', amount: 400, description: 'Synthetic transfer' });
+  const base = context({ today: new Date('2026-10-20T12:00:00Z') });
+  const classified: BankTransactionReconciliation = { bankTransactionId: tx.id, status: 'unmatched',
+    classification: { propertyId: property.id, category: 'RENT', recurring: false },
+    createdAt: '2026-10-20T12:00:00Z', updatedAt: '2026-10-20T12:00:00Z' };
+  assert.equal(suggestBankTransactionMatch(tx, base), null);
+  const result = confirmBankTransactionMatch({ transaction: tx, targetType: 'rent-receivable', targetId: receivable.id,
+    manualPeriodSelection: true, reconciliations: [classified], context: base });
+  assert.ok(result);
+  assert.equal(result.reconciliations[0].paymentLinkType, 'created-bank-sync');
+  assert.equal(result.rentPayments.length, 1);
+  assert.equal(buildRentReceivableViews(result.rentReceivables, result.rentPayments, [property])[0].outstandingAmount, 1050);
+  const again = confirmBankTransactionMatch({ transaction: tx, targetType: 'rent-receivable', targetId: receivable.id,
+    manualPeriodSelection: true, reconciliations: result.reconciliations,
+    context: { ...base, rentPayments: result.rentPayments } });
+  assert.equal(again?.rentPayments.length, 1);
+});
+
+test('one reconciled partial rent payment feeds property and portfolio actuals without changing expected rent', () => {
+  const paid = transaction({ amount: 600, description: 'Rent 2026-09 Central Apartment' });
+  const matched = confirmBankTransactionMatch({ transaction: paid, targetType: 'rent-receivable', targetId: receivable.id,
+    reconciliations: [], context: context() });
+  assert.ok(matched);
+  const otherProperty = { ...property, id: 'other-property', name: 'Other Apartment' };
+  const otherReceivable = { ...receivable, id: 'other-receivable', propertyId: otherProperty.id, expectedAmount: 500 };
+  const portfolioViews = buildRentReceivableViews([...matched.rentReceivables, otherReceivable], matched.rentPayments,
+    [property, otherProperty], new Date('2026-09-16'));
+  const propertyActual = summarizeRentPeriod(portfolioViews.filter(view => view.propertyId === property.id), '2026-09');
+  const portfolioActual = summarizeRentPeriod(portfolioViews, '2026-09');
+  assert.equal(propertyActual.expectedAmount, 1450);
+  assert.equal(propertyActual.receivedAmount, 600);
+  assert.equal(propertyActual.outstandingAmount, 850);
+  assert.equal(portfolioActual.expectedAmount, 1950);
+  assert.equal(portfolioActual.receivedAmount, propertyActual.receivedAmount);
+  assert.equal(portfolioActual.outstandingAmount, 1350);
+  assert.equal(matched.rentPayments.length, 1);
+});
+
+test('a stale deterministic payment ID cannot be silently reused for another reconciliation', () => {
+  const tx = transaction();
+  const stale = { id: `bank-payment:${encodeURIComponent(tx.id)}`, propertyId: property.id,
+    leaseId: receivable.leaseId, receivedDate: '2026-09-03', amount: 1450, currency: 'EUR' as const,
+    source: 'bank_sync' as const, allocations: [{ receivableId: 'other-receivable', amount: 1450 }] };
+  assert.equal(suggestBankTransactionMatch(tx, context({ rentPayments: [stale] }))?.targetId, receivable.id);
+  assert.equal(confirmBankTransactionMatch({ transaction: tx, targetType: 'rent-receivable', targetId: receivable.id,
+    reconciliations: [], context: context({ rentPayments: [stale] }) }), null);
+});
+
+test('unallocated manual rent is reviewed before a bank transaction can create another receipt', () => {
+  const manual = { id: 'unallocated-manual', propertyId: property.id, leaseId: receivable.leaseId,
+    receivedDate: '2026-09-03', amount: 1450, currency: 'EUR' as const,
+    source: 'manual' as const, allocations: [] };
+  const base = context({ rentPayments: [manual] });
+  assert.equal(suggestBankTransactionMatch(transaction(), base), null);
+  assert.equal(confirmBankTransactionMatch({ transaction: transaction(), targetType: 'rent-receivable',
+    targetId: receivable.id, reconciliations: [], context: base }), null);
+  const assigned = { ...manual, allocations: [{ receivableId: receivable.id, amount: 1450 }] };
+  const linked = confirmBankTransactionMatch({ transaction: transaction(), targetType: 'rent-receivable',
+    targetId: receivable.id, reconciliations: [], context: context({ rentPayments: [assigned] }) });
+  assert.equal(linked?.reconciliations[0].paymentLinkType, 'linked-manual');
+  assert.deepEqual(linked?.rentPayments, [assigned]);
+});
+
+test('a mismatched payment allocation invalidates a bank match instead of masking outstanding rent', () => {
+  const confirmed = confirmBankTransactionMatch({ transaction: transaction(), targetType: 'rent-receivable',
+    targetId: receivable.id, reconciliations: [], context: context() });
+  assert.ok(confirmed);
+  const misplaced = { ...confirmed.rentPayments[0],
+    allocations: [{ receivableId: 'another-period', amount: 1450 }] };
+  const badContext = context({ rentPayments: [misplaced] });
+  assert.equal(getBankReconciliationView(transaction(), confirmed.reconciliations, badContext).status, 'unmatched');
+  assert.equal(confirmBankTransactionMatch({ transaction: transaction(), targetType: 'rent-receivable',
+    targetId: receivable.id, reconciliations: confirmed.reconciliations, context: badContext }), null);
+  assert.equal(buildRentReceivableViews([receivable], [misplaced], [property])[0].outstandingAmount, 1450);
+});
+
+test('bulk historical rent classification rechecks the balance after each selected transaction', () => {
+  const first = transaction({ id: 'bulk-rent-1', externalTransactionId: 'bulk-rent-1', amount: 800,
+    description: 'Rent Central Apartment' });
+  const second = transaction({ id: 'bulk-rent-2', externalTransactionId: 'bulk-rent-2', amount: 800,
+    description: 'Rent Central Apartment' });
+  const rule: BankTransactionClassificationRule = { id: 'bulk-rent-rule', name: 'Synthetic rent', enabled: true,
+    priority: 10, action: 'classify', counterparty: 'Tenant transfer', direction: 'inflow', currency: 'EUR',
+    propertyId: property.id, category: 'RENT', recurring: true, createdAt: '2026-01-01', updatedAt: '2026-01-01' };
+  const result = applySelectedHistoricalClassification({ ruleId: rule.id,
+    transactionIds: [first.id, first.id, second.id], reconciliations: [],
+    context: context({ bankTransactionRules: [rule], bankTransactions: [first, second] }) });
+  assert.equal(result.posted, 1);
+  assert.equal(result.review, 1);
+  assert.equal(result.rentPayments.length, 1);
+  assert.equal(result.rentPayments[0].amount, 800);
+  assert.equal(buildRentReceivableViews(result.rentReceivables, result.rentPayments, [property])[0].outstandingAmount, 650);
+});
+
+test('bulk historical expense classification creates distinct payments only for selected eligible entries', () => {
+  const first = transaction({ id: 'bulk-expense-1', amount: -42, description: 'Synthetic utility invoice 1',
+    counterparty: 'Utility Vendor' });
+  const second = transaction({ id: 'bulk-expense-2', amount: -84, description: 'Synthetic utility invoice 2',
+    counterparty: 'Utility Vendor' });
+  const rule: BankTransactionClassificationRule = { id: 'bulk-expense-rule', name: 'Synthetic utility', enabled: true,
+    priority: 10, action: 'classify', counterparty: 'Utility Vendor', direction: 'outflow', currency: 'EUR',
+    propertyId: property.id, category: 'ELECTRICITY', recurring: true, createdAt: '2026-01-01', updatedAt: '2026-01-01' };
+  const result = applySelectedHistoricalClassification({ ruleId: rule.id,
+    transactionIds: [first.id, second.id], reconciliations: [],
+    context: context({ bankTransactionRules: [rule], bankTransactions: [first, second], expenseObligations: [] }) });
+  assert.equal(result.posted, 2);
+  assert.equal(result.review, 0);
+  assert.equal(result.expensePayments.length, 2);
+  assert.equal(new Set(result.expensePayments.map(payment => payment.id)).size, 2);
+});
+
+test('distinct destination banks and explicit rental periods are not duplicate candidates', () => {
+  const imported = transaction({ id: 'statement-period', providerName: 'other', connectionId: 'statement:synthetic',
+    description: 'Rent 2026-09', providerMetadata: { destinationBank: 'Bank A' } });
+  const differentBank = transaction({ id: 'provider-bank', providerName: 'plaid', connectionId: 'provider',
+    description: 'Rent 2026-09', providerMetadata: { destinationBank: 'Bank B' } });
+  const differentPeriod = transaction({ ...differentBank, id: 'provider-period', description: 'Rent 2026-08',
+    providerMetadata: { destinationBank: 'Bank A' } });
+  assert.deepEqual(findBankTransactionDuplicateCandidates(imported, [imported, differentBank, differentPeriod]), []);
+  const described = { ...imported, id: 'statement-described', description: 'Rent 2026-09, destination bank: Bank A',
+    providerMetadata: undefined };
+  const otherDescribed = { ...differentBank, id: 'provider-described', description: 'Rent 2026-09, destination bank: Bank B',
+    providerMetadata: undefined, counterparty: described.counterparty };
+  assert.deepEqual(findBankTransactionDuplicateCandidates(described, [described, otherDescribed]), []);
+});
+
+test('cross-source exact date amount duplicates require review, can be rejected or confirmed without changing identity', async () => {
+  const imported = transaction({ id: 'a-import', providerName: 'other', connectionId: 'statement:santander-es:fp',
+    externalTransactionId: 'statement-id', description: 'Monthly rent transfer', counterparty: 'Tenant Alpha' });
+  const provider = transaction({ id: 'z-provider', providerName: 'plaid', connectionId: 'plaid-link',
+    externalTransactionId: 'provider-id', description: 'Monthly rent transfer', counterparty: 'Tenant Alpha' });
+  const pair = [imported, provider];
+  assert.deepEqual(findBankTransactionDuplicateCandidates(imported, pair).map((item) => item.id), ['z-provider']);
+  const changedStatementIdentity = transaction({ id: 'second-import', providerName: 'other',
+    connectionId: imported.connectionId, externalTransactionId: 'changed-statement-id', description: 'Monthly rent transfer', counterparty: 'Tenant Alpha' });
+  assert.deepEqual(findBankTransactionDuplicateCandidates(imported, [imported, changedStatementIdentity]).map((item) => item.id), ['second-import']);
+  assert.deepEqual(findBankTransactionDuplicateCandidates(provider,
+    [provider, transaction({ id: 'repeat-provider', providerName: 'plaid', connectionId: 'plaid-link' })]), []);
+  const view = getBankReconciliationView(provider, [], context({ bankTransactions: pair }));
+  assert.equal(view.status, 'duplicate-review');
+  assert.equal(view.suggestion, null);
+  assert.deepEqual(resolveBankTransactionDuplicate({ transactionId: imported.id, candidateId: provider.id,
+    confirmed: false, transactions: pair, reconciliations: [] }).map((item) => item.duplicateResolution?.status), ['rejected', 'rejected']);
+  const confirmed = resolveBankTransactionDuplicate({ transactionId: imported.id, candidateId: provider.id,
+    confirmed: true, transactions: pair, reconciliations: [] });
+  assert.deepEqual(confirmed.map((item) => item.bankTransactionId), ['a-import', 'z-provider']);
+  assert.equal(getBankReconciliationView(provider, confirmed, context({ bankTransactions: pair })).status, 'duplicate');
+  assert.equal(findBankTransactionDuplicateCandidates(imported, pair, confirmed).length, 0);
+  assert.equal(confirmBankTransactionMatch({ transaction: provider, targetType: 'rent-receivable',
+    targetId: receivable.id, reconciliations: confirmed, context: context({ bankTransactions: pair }) }), null);
+  const existingDecision: BankTransactionReconciliation = { bankTransactionId: imported.id, status: 'matched',
+    targetType: 'rent-receivable', targetId: receivable.id, paymentId: 'manual-rent-payment',
+    paymentLinkType: 'linked-manual', createdAt: '2026-09-01', updatedAt: '2026-09-01' };
+  const retainCanonical = resolveBankTransactionDuplicate({ transactionId: imported.id, candidateId: provider.id,
+    confirmed: true, transactions: pair, reconciliations: [existingDecision] });
+  assert.equal(retainCanonical.find((item) => item.bankTransactionId === imported.id)?.status, 'matched');
+  assert.equal(retainCanonical.find((item) => item.bankTransactionId === provider.id)?.duplicateResolution?.canonicalTransactionId, imported.id);
+  const portfolio = { ...emptyPortfolioData, bankTransactions: pair, bankTransactionReconciliations: confirmed };
+  await saveUserPortfolio('duplicate-review-user', portfolio);
+  const loaded = await loadUserPortfolio('duplicate-review-user');
+  assert.deepEqual(loaded.bankTransactionReconciliations?.map((item) => item.duplicateResolution?.status), ['confirmed', 'confirmed']);
+  assert.deepEqual((loaded.bankTransactions ?? []).map((item) => item.id), ['a-import', 'z-provider']);
+});
+
+test('duplicate review requires matching transaction evidence and distinguishes accounts and invoice references', () => {
+  const imported = transaction({ id: 'statement', providerName: 'other', connectionId: 'statement:account-a',
+    description: 'Invoice INV-100 payable to Vendor One', counterparty: 'Vendor One',
+    providerMetadata: { destinationAccount: 'ES0000000000000000000001' } });
+  const base = { ...imported, id: 'provider', providerName: 'plaid' as const, connectionId: 'provider-link' };
+  assert.deepEqual(findBankTransactionDuplicateCandidates(imported, [imported, { ...base, description: 'Invoice INV-200 payable to Vendor One' }]), []);
+  assert.deepEqual(findBankTransactionDuplicateCandidates(imported, [imported, { ...base, description: 'Electricity bill', counterparty: 'Utility Two' }]), []);
+  assert.deepEqual(findBankTransactionDuplicateCandidates(imported, [imported, { ...base, description: imported.description,
+    counterparty: imported.counterparty, providerMetadata: { destinationAccount: 'ES1234567890123456789012' } }]), []);
+});
+
+test('conflicting duplicate decisions remain flagged for review', () => {
+  const pair = [transaction({ id: 'a-import', providerName: 'other', connectionId: 'statement:santander-es:fp' }),
+    transaction({ id: 'z-provider', providerName: 'plaid', connectionId: 'plaid-link' })];
+  const existing: BankTransactionReconciliation[] = pair.map((item, index) => ({ bankTransactionId: item.id,
+    status: index ? 'ignored' : 'matched', createdAt: '2026-09-01', updatedAt: '2026-09-01' }));
+  const result = resolveBankTransactionDuplicate({ transactionId: pair[0].id, candidateId: pair[1].id,
+    confirmed: true, transactions: pair, reconciliations: existing });
+  assert.equal(result.every((item) => item.duplicateResolution?.status === 'conflict'), true);
+  assert.equal(getBankReconciliationView(pair[1], result, context({ bankTransactions: pair })).status, 'duplicate-review');
+});
+
+test('confirmed duplicate linked and statement accounts do not count twice in liquidity after reload', async () => {
+  const statement = { ...createLinkedCashAccount({ id: 'statement-account', providerName: 'other' }),
+    sourceType: 'statement-import' as const, institutionName: 'Santander Spain', currency: 'EUR' as const };
+  const linked = { ...createLinkedCashAccount({ id: 'provider-account', providerName: 'plaid' }),
+    institutionName: 'Banco Santander', currency: 'EUR' as const };
+  assert.deepEqual(findCashAccountDuplicateCandidates(statement, [statement, linked]).map((item) => item.id), ['provider-account']);
+  const confirmed = { ...statement, duplicateOfCashAccountId: linked.id };
+  assert.equal(isActiveCashAccountIncludedInPortfolio(confirmed), false);
+  assert.equal(isActiveCashAccountIncludedInPortfolio(linked), true);
+  await saveUserPortfolio('duplicate-account-user', { ...emptyPortfolioData, cashAccounts: [confirmed, linked] });
+  const loaded = await loadUserPortfolio('duplicate-account-user');
+  assert.equal(loaded.cashAccounts.find((item) => item.id === statement.id)?.duplicateOfCashAccountId, linked.id);
+  assert.equal(isActiveCashAccountIncludedInPortfolio(loaded.cashAccounts.find((item) => item.id === statement.id)!), false);
 });
 const context = (overrides: Partial<BankReconciliationContext> = {}): BankReconciliationContext => ({
   properties: [property],
@@ -154,6 +424,24 @@ test('confirmed imported utility teaches amount-independent suggestion, never au
   assert.equal(second.expenseObligations.length, 2);
 });
 
+test('SEPA mandate evidence survives changing receipt numbers and bank descriptions', () => {
+  const first = transaction({ id: 'mandate-first', amount: -67, description: 'SEPA DD receipt 100491',
+    counterparty: 'Utility Co', providerMetadata: { sepaMandateReference: 'MANDATE-ABC-123' } });
+  const older = transaction({ id: 'mandate-older', amount: -70, description: 'SEPA direct debit receipt 993824',
+    counterparty: 'Utility Company', providerMetadata: { sepaMandateReference: 'MANDATE ABC 123' } });
+  const account = { ...createLinkedCashAccount({ id: first.cashAccountId, connectionId: first.connectionId,
+    providerName: first.providerName }), sourceType: 'statement-import' as const };
+  const base = context({ expenseObligations: [], cashAccounts: [account], bankTransactions: [first, older] });
+  const matched = categorizeBankTransaction({ transaction: first, propertyId: property.id,
+    category: 'ELECTRICITY', reconciliations: [], context: base });
+  assert.ok(matched);
+  const view = getBankReconciliationView(older, matched.reconciliations, { ...base,
+    expenseObligations: matched.expenseObligations, expensePayments: matched.expensePayments });
+  assert.equal(view.status, 'suggested');
+  assert.equal(view.suggestion?.propertyId, property.id);
+  assert.ok(view.suggestion?.reasons.includes('previously-confirmed-mandate'));
+});
+
 test('fixed one-off learned classification requires an amount near the confirmed premium', () => {
   const first = transaction({ id: 'premium-1', amount: -80,
     description: 'Insurance Provider Monthly Premium', counterparty: 'Synthetic Insurer' });
@@ -201,6 +489,19 @@ test('specific electricity classification reuses one unique configured utilities
   assert.equal(result.reconciliations[0].targetId, configured.id);
   assert.equal(result.reconciliations[0].expenseCategory, 'ELECTRICITY');
   assert.equal(result.expensePayments[0].allocations[0].obligationId, configured.id);
+});
+
+test('new classification rules immediately suggest older unmatched transactions without posting', () => {
+  const old = transaction({ id: 'older-unmatched', amount: -42, description: 'Monthly Electric', counterparty: 'Electric Co' });
+  const account = createLinkedCashAccount({ id: old.cashAccountId, connectionId: old.connectionId,
+    providerName: old.providerName });
+  const rule = { id: 'electric-rule', name: 'Electric Co', enabled: true, priority: 100, action: 'classify' as const,
+    counterparty: 'electric co', direction: 'outflow' as const, currency: 'EUR' as const, propertyId: property.id,
+    category: 'ELECTRICITY' as const, recurring: true, createdAt: '2026-01-01', updatedAt: '2026-01-01' };
+  const view = getBankReconciliationView(old, [], context({ cashAccounts: [account], bankTransactions: [old], bankTransactionRules: [rule] }));
+  assert.equal(view.status, 'suggested');
+  assert.equal(view.learningSuggestion?.ruleId, rule.id);
+  assert.deepEqual(view.learningSuggestion && [view.learningSuggestion.propertyId, view.learningSuggestion.category], [property.id, 'ELECTRICITY']);
 });
 
 test('classification links one existing manual expense payment without posting a duplicate', () => {
@@ -484,7 +785,8 @@ test('matched lifecycle transaction remains matched and cannot create a duplicat
   });
 
   assert.equal(resynced.id, pending.id);
-  assert.equal(getBankReconciliationView(resynced, confirmed.reconciliations, context()).status, 'matched');
+  assert.equal(getBankReconciliationView(resynced, confirmed.reconciliations,
+    context({ rentPayments: confirmed.rentPayments })).status, 'matched');
   assert.ok(repeated);
   assert.equal(repeated.rentPayments.length, 1);
   assert.equal(repeated.reconciliations.length, 1);
@@ -495,6 +797,38 @@ test('a transaction outside conservative amount and date rules remains unmatched
   const view = getBankReconciliationView(invalid, [], context());
   assert.equal(view.status, 'unmatched');
   assert.equal(view.suggestion, null);
+});
+
+test('a matched transaction returns to review when its linked payment is deleted or property disappears', () => {
+  const tx = transaction();
+  const confirmed = confirmBankTransactionMatch({ transaction: tx, targetType: 'rent-receivable',
+    targetId: receivable.id, reconciliations: [], context: context() });
+  assert.ok(confirmed);
+  assert.equal(getBankReconciliationView(tx, confirmed.reconciliations,
+    context({ rentPayments: confirmed.rentPayments })).status, 'matched');
+  assert.equal(getBankReconciliationView(tx, confirmed.reconciliations,
+    context({ rentPayments: [] })).status, 'unmatched');
+  assert.equal(getBankReconciliationView(tx, confirmed.reconciliations,
+    context({ rentPayments: confirmed.rentPayments, properties: [] })).status, 'unmatched');
+  assert.equal(getBankReconciliationView(transaction({ amount: 1200 }), confirmed.reconciliations,
+    context({ rentPayments: confirmed.rentPayments })).status, 'unmatched');
+});
+
+test('persisted invalidation reverses only bank payments, retains manual payments and is idempotent', () => {
+  const tx = transaction();
+  const confirmed = confirmBankTransactionMatch({ transaction: tx, targetType: 'rent-receivable',
+    targetId: receivable.id, reconciliations: [], context: context() });
+  assert.ok(confirmed);
+  const manual = { ...confirmed.rentPayments[0], id: 'manual-payment', source: 'manual' as const };
+  const first = invalidateBankTransactionMatches({ bankTransactionIds: [tx.id],
+    reconciliations: confirmed.reconciliations, rentPayments: [...confirmed.rentPayments, manual], expensePayments: [] });
+  assert.equal(first.reconciliations[0].status, 'unmatched');
+  assert.equal(first.reconciliations[0].paymentId, null);
+  assert.equal(first.reconciliations[0].historicalPaymentId, confirmed.reconciliations[0].paymentId);
+  assert.deepEqual(first.rentPayments.map((payment) => payment.id), ['manual-payment']);
+  const repeated = invalidateBankTransactionMatches({ bankTransactionIds: [tx.id],
+    reconciliations: first.reconciliations, rentPayments: first.rentPayments, expensePayments: [] });
+  assert.deepEqual(repeated, first);
 });
 
 test('confirm rent match then unmatch removes only its bank payment and restores outstanding rent', () => {
@@ -1322,7 +1656,7 @@ test('different manual amount does not falsely link', () => {
   assert.notEqual(suggestion?.existingPaymentId, manualPayment.id);
 });
 
-test('manual payment allocated to a different obligation does not falsely link', () => {
+test('manual payment allocated to a different obligation remains for review', () => {
   const manualPayment = {
     id: 'manual-rent-different-obligation',
     propertyId: property.id,
@@ -1336,8 +1670,7 @@ test('manual payment allocated to a different obligation does not falsely link',
   const suggestion = suggestBankTransactionMatch(
     transaction(), context({ rentPayments: [manualPayment] })
   );
-  assert.equal(suggestion?.targetId, receivable.id);
-  assert.equal(suggestion?.existingPaymentId, undefined);
+  assert.equal(suggestion, null);
 });
 
 test('an existing manual payment already linked to another transaction is not reused', () => {

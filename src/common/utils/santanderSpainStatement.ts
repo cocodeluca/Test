@@ -2,7 +2,7 @@ import { read, utils, type WorkBook } from 'xlsx';
 import type { BankTransaction, CashAccount } from '../types';
 import type { DisplayCurrency } from '../types/settings';
 import { normalizeCashAccount } from './cashAccounts';
-import { getBankTransactionIdentity, normalizeProviderTransactions } from './bankTransactions';
+import { getBankTransactionIdentity, normalizeProviderTransactions, upsertBankTransactions } from './bankTransactions';
 import type { CurrencyRates } from './currency';
 
 export const SANTANDER_XLS_MAX_BYTES = 5 * 1024 * 1024;
@@ -225,6 +225,11 @@ export const applySantanderStatementImport = (
       balanceMinorUnits: row.balanceMinorUnits },
   })), { providerName: 'other', providerEnvironment: null,
     connectionId: account.connectionId!, accounts: [account], reportingCurrency, fxRates, syncedAt: timestamp });
+  // Use the same canonical upsert as provider sync. Stable statement IDs keep
+  // reconciliation decisions attached to the row when an overlapping export is imported.
+  const nextTransactions = upsertBankTransactions(transactions, incoming);
+  const nextIds = new Set(incoming.map((transaction) => transaction.id));
+  const newTransactions = nextTransactions.filter((transaction) => nextIds.has(transaction.id));
   return { account, accounts: existing ? accounts.map((item) => item.id === existing.id ? account : item) : [...accounts, account],
-    transactions: [...transactions, ...incoming], newTransactions: incoming, duplicateCount: preview.duplicateCount };
+    transactions: nextTransactions, newTransactions, duplicateCount: preview.duplicateCount };
 };

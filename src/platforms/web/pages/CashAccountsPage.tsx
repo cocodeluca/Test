@@ -18,6 +18,9 @@ import type {
   BankConnection,
   BankTransaction,
   BankTransactionReconciliation,
+  BankTransactionClassificationRule,
+  BankTransactionCategory,
+  BankTransactionLearningChoice,
   BankReconciliationTargetType,
   BankTransactionSyncState,
   CashAccount,
@@ -26,8 +29,8 @@ import type {
   ExpensePayment,
   OpenBankingProviderName,
   Property,
-  PropertyExpenseRule,
   PropertyExpenseCategory,
+  PropertyExpenseRule,
   RentPayment,
   RentReceivable,
 } from '../../../common/types';
@@ -38,20 +41,27 @@ import {
   createManualCashAccount,
   getCashAccountBalance,
   getCashAccountDisplayName,
+  findCashAccountDuplicateCandidates,
   getBankConnectionReconnectMode,
   isCashAccountIncludedInPortfolio,
   providerLabels,
   setLinkedCashAccountPortfolioInclusion,
   syncStatusLabels,
 } from '../../../common/utils/cashAccounts';
+import { createBankTransactionRule } from '../../../common/utils/bankTransactionPatterns';
+import type { BankTransactionRuleSuggestion } from '../../../common/utils/bankTransactionPatterns';
+import { automaticallyReconcileBankTransactions, type BankImportSummary } from '../../../common/utils/automaticBankReconciliation';
 import { normalizeProviderTransactions } from '../../../common/utils/bankTransactions';
 import { applySantanderStatementImport, getSantanderImportPreview, parseSantanderSpainXls,
   type SantanderStatement } from '../../../common/utils/santanderSpainStatement';
 import {
   confirmBankTransactionMatch,
+  applySelectedHistoricalClassification,
+  recordBankTransactionLearningDecision,
   categorizeBankTransaction,
-  ignoreBankTransaction,
   unmatchBankTransaction,
+  resolveBankTransactionDuplicate,
+  suggestBankTransactionMatch,
 } from '../../../common/utils/bankReconciliation';
 import {
   applyBankConnectionAccountResult,
@@ -59,6 +69,9 @@ import {
   applyBankConnectionDisconnect,
   applyBankConnectionSyncFailure,
   applyBankConnectionTransactionResult,
+  applyTestConnectionCleanup,
+  auditTestConnectionCleanup,
+  getDisposableTestConnectionKind,
   canRunBankConnectionRefresh,
   getBankConnectionDeletionEligibility,
   type BankingConnectionOperationState,
@@ -94,6 +107,8 @@ interface CashAccountsPageProps {
   bankConnections: BankConnection[];
   bankTransactions: BankTransaction[];
   bankTransactionReconciliations: BankTransactionReconciliation[];
+  bankTransactionRules?: BankTransactionClassificationRule[];
+  onUpdateBankTransactionRules?: (rules: BankTransactionClassificationRule[]) => void;
   bankTransactionSyncStates: BankTransactionSyncState[];
   properties: Property[];
   rentReceivables: RentReceivable[];
@@ -151,11 +166,14 @@ export const CashAccountsPage: React.FC<CashAccountsPageProps> = ({
   onUpdateBankConnections,
   onUpdateBankTransactions,
   onUpdateBankTransactionReconciliations,
+  bankTransactionRules = [],
+  onUpdateBankTransactionRules,
   onUpdateBankTransactionSyncStates,
   onUpdateRentCollection,
   onUpdatePropertyExpenses,
 }) => {
-  const { settings, t } = useSettings();
+  const { settings, updateSettings, t } = useSettings();
+  const [importSummary, setImportSummary] = useState<BankImportSummary | null>(null);
   const [activeTab, setActiveTab] = useState<CashTab>('accounts');
   const [transactionAccountId, setTransactionAccountId] = useState('all');
   const [selectedAccountId, setSelectedAccountId] = useState<string | null>(cashAccounts[0]?.id ?? null);
@@ -170,6 +188,7 @@ export const CashAccountsPage: React.FC<CashAccountsPageProps> = ({
   const [institutionName, setInstitutionName] = useState('Linked institution');
   const [mockScenario, setMockScenario] = useState<'success' | 'needs-reauth' | 'error'>('success');
   const [connectionMessage, setConnectionMessage] = useState<string | null>(null);
+  const [sandboxCleanupConnectionId, setSandboxCleanupConnectionId] = useState<string | null>(null);
   const [showStatementImport, setShowStatementImport] = useState(false);
   const [statement, setStatement] = useState<SantanderStatement | null>(null);
   const [statementError, setStatementError] = useState<string | null>(null);
@@ -211,7 +230,19 @@ export const CashAccountsPage: React.FC<CashAccountsPageProps> = ({
     targets: { rentReceivables?: RentReceivable[]; expenseObligations?: ExpenseObligation[] } = {}
   ) => {
     const current = bankingStateRef.current;
-    const next = update(current);
+    let next = update(current);
+    if (next.bankTransactions !== current.bankTransactions) {
+      const automatic = automaticallyReconcileBankTransactions({ transactions: next.bankTransactions,
+        previousTransactions: current.bankTransactions, reconciliations: next.bankTransactionReconciliations,
+        rules: rulesRef.current, settings, context: { properties, cashAccounts: next.cashAccounts,
+          rentReceivables, rentPayments: next.rentPayments, expenseObligations: next.expenseObligations ?? expenseObligations,
+          expensePayments: next.expensePayments, propertyExpenseRules } });
+      next = { ...next, bankTransactionReconciliations: automatic.reconciliations,
+        rentPayments: automatic.rentPayments, expensePayments: automatic.expensePayments,
+        expenseObligations: automatic.expenseObligations };
+      targets.rentReceivables = automatic.rentReceivables;
+      setImportSummary(automatic.summary);
+    }
     bankingStateRef.current = next;
     if (next.cashAccounts !== current.cashAccounts) onUpdateCashAccounts(next.cashAccounts);
     if (next.bankConnections !== current.bankConnections) onUpdateBankConnections(next.bankConnections);
@@ -286,12 +317,14 @@ export const CashAccountsPage: React.FC<CashAccountsPageProps> = ({
     if (!statement || statementBusy) return;
     setStatementBusy(true);
     try {
+      const duplicateCount = getSantanderImportPreview(statement, bankingStateRef.current.bankTransactions).duplicateCount;
       const next = commitBankingState((current) => {
         const result = applySantanderStatementImport(statement, current.cashAccounts,
           current.bankTransactions, userId, settings.currency, getSettingsCurrencyRates(settings),
           new Date().toISOString(), t('cashAccounts.statementImport.accountName', { mask: statement.maskedReference }));
         return { ...current, cashAccounts: result.accounts, bankTransactions: result.transactions };
       });
+      setImportSummary(current => current ? { ...current, duplicate: duplicateCount } : current);
       const imported = next.cashAccounts.find((account) => account.sourceType === 'statement-import' &&
         account.statementAccountFingerprint === statement.accountFingerprint);
       if (imported) {
@@ -324,7 +357,11 @@ export const CashAccountsPage: React.FC<CashAccountsPageProps> = ({
   const mockConnection = bankConnections.find(
     (connection) => connection.providerName === 'mock-bank' && connection.connectionStatus !== 'disconnected'
   );
+  const rulesRef = useRef(bankTransactionRules);
+  rulesRef.current = bankTransactionRules;
+  const updateRules = (rules: BankTransactionClassificationRule[]) => { rulesRef.current = rules; onUpdateBankTransactionRules?.(rules); };
   const reconciliationContext = {
+    bankTransactionRules,
     properties,
     rentReceivables,
     rentPayments,
@@ -337,15 +374,18 @@ export const CashAccountsPage: React.FC<CashAccountsPageProps> = ({
   const handleConfirmTransaction = (
     transaction: BankTransaction,
     targetType: BankReconciliationTargetType,
-    targetId: string
+    targetId: string,
+    manualPeriodSelection = false
   ) => {
     const current = bankingStateRef.current;
     const result = confirmBankTransactionMatch({
       transaction,
       targetType,
       targetId,
+      manualPeriodSelection,
       reconciliations: current.bankTransactionReconciliations,
       context: {
+        bankTransactionRules: rulesRef.current,
         properties,
         rentReceivables,
         rentPayments: current.rentPayments,
@@ -356,7 +396,7 @@ export const CashAccountsPage: React.FC<CashAccountsPageProps> = ({
         bankTransactions: current.bankTransactions,
       },
     });
-    if (!result) return;
+    if (!result) return false;
     commitBankingState((latest) => ({
       ...latest,
       bankTransactionReconciliations: result.reconciliations,
@@ -367,36 +407,72 @@ export const CashAccountsPage: React.FC<CashAccountsPageProps> = ({
       rentReceivables: result.rentReceivables,
       expenseObligations: result.expenseObligations,
     });
+    return true;
   };
 
-  const handleIgnoreTransaction = (transaction: BankTransaction) => {
-    commitBankingState((current) => ({
-      ...current,
-      bankTransactionReconciliations: ignoreBankTransaction(
-        current.bankTransactionReconciliations,
-        transaction.id
-      ),
-    }));
-  };
-
-  const handleCategorizeTransaction = (
-    transaction: BankTransaction, propertyId: string, category: PropertyExpenseCategory
-  ) => {
+  const handleConfirmRuleSuggestion = (transaction: BankTransaction, suggestion: BankTransactionRuleSuggestion): string | null => {
+    if (suggestion.action !== 'classify' || !suggestion.propertyId || !suggestion.category) return t('learning.cannotConfirmRule');
     const current = bankingStateRef.current;
-    const result = categorizeBankTransaction({ transaction, propertyId, category,
+    const context = { ...reconciliationContext, ...current, bankTransactionRules: rulesRef.current,
+      properties, cashAccounts, bankTransactions: current.bankTransactions };
+    let result;
+    if (transaction.amount < 0 && !['RENT', 'OTHER_INCOME'].includes(suggestion.category)) {
+      result = categorizeBankTransaction({ transaction, propertyId: suggestion.propertyId,
+        category: suggestion.category as PropertyExpenseCategory, reconciliations: current.bankTransactionReconciliations, context });
+    } else if (transaction.amount > 0 && suggestion.category === 'RENT') {
+      const match = suggestBankTransactionMatch(transaction, context, current.bankTransactionReconciliations);
+      if (!match || match.targetType !== 'rent-receivable') return t('learning.noUniqueRentTarget');
+      result = confirmBankTransactionMatch({ transaction, targetType: match.targetType, targetId: match.targetId,
+        reconciliations: current.bankTransactionReconciliations, context });
+    } else return t('learning.cannotConfirmRule');
+    if (!result) return t('learning.cannotConfirmRule');
+    commitBankingState(latest => ({ ...latest, bankTransactionReconciliations: result.reconciliations,
+      rentPayments: result.rentPayments, expensePayments: result.expensePayments,
+      expenseObligations: result.expenseObligations }), {
+      rentReceivables: result.rentReceivables, expenseObligations: result.expenseObligations,
+    });
+    return null;
+  };
+  const handleApplyHistoricalRule = (ruleId: string, transactionIds: string[]) => {
+    const current = bankingStateRef.current;
+    const result = applySelectedHistoricalClassification({ ruleId, transactionIds,
       reconciliations: current.bankTransactionReconciliations,
-      context: { properties, rentReceivables, rentPayments: current.rentPayments,
-        propertyExpenseRules, expenseObligations: current.expenseObligations ?? expenseObligations,
-        expensePayments: current.expensePayments,
-        cashAccounts: current.cashAccounts, bankTransactions: current.bankTransactions },
+      context: { ...reconciliationContext, ...current, bankTransactionRules: rulesRef.current,
+        properties, cashAccounts, bankTransactions: current.bankTransactions } });
+    if (result.posted > 0) commitBankingState(latest => ({ ...latest,
+      bankTransactionReconciliations: result.reconciliations, rentPayments: result.rentPayments,
+      expensePayments: result.expensePayments, expenseObligations: result.expenseObligations,
+    }), { rentReceivables: result.rentReceivables, expenseObligations: result.expenseObligations });
+    return { posted: result.posted, review: result.review };
+  };
+
+  const handleLearningDecision = (transaction: BankTransaction, action: 'classify' | 'ignore',
+    choice: BankTransactionLearningChoice, propertyId?: string, category?: BankTransactionCategory, recurring = false) => {
+    const current = bankingStateRef.current;
+    if (action === 'classify' && current.bankTransactionReconciliations.some(item => item.bankTransactionId === transaction.id && item.status === 'matched')) {
+      if (!propertyId || !category || category === 'RENT' || category === 'OTHER_INCOME') return;
+      const rule = choice === 'remember' ? createBankTransactionRule({ transaction, action, propertyId, category, recurring }) : null;
+      const edited = categorizeBankTransaction({ transaction, propertyId, category, reconciliations: current.bankTransactionReconciliations,
+        context: { ...reconciliationContext, ...current } });
+      if (!edited) return;
+      commitBankingState(latest => ({ ...latest, bankTransactionReconciliations: edited.reconciliations,
+        expensePayments: edited.expensePayments, expenseObligations: edited.expenseObligations }), { expenseObligations: edited.expenseObligations });
+      if (rule) updateRules([...rulesRef.current, rule]);
+      return;
+    }
+    const result = recordBankTransactionLearningDecision({ transaction, action, choice, propertyId, category, recurring,
+      rules: rulesRef.current, reconciliations: current.bankTransactionReconciliations,
+      context: { ...reconciliationContext, ...current },
     });
     if (!result) return;
-    commitBankingState((latest) => ({ ...latest,
-      bankTransactionReconciliations: result.reconciliations,
-      expensePayments: result.expensePayments,
-      expenseObligations: result.expenseObligations,
-    }), { expenseObligations: result.expenseObligations });
+    commitBankingState(latest => ({ ...latest, bankTransactionReconciliations: result.reconciliations }));
+    if (result.rules !== rulesRef.current) updateRules(result.rules);
   };
+  const handleIgnoreTransaction = (transaction: BankTransaction, choice: BankTransactionLearningChoice = 'once') =>
+    handleLearningDecision(transaction, 'ignore', choice);
+  const handleCategorizeTransaction = (transaction: BankTransaction, propertyId: string, category: BankTransactionCategory,
+    choice: BankTransactionLearningChoice = 'once', recurring = false) =>
+    handleLearningDecision(transaction, 'classify', choice, propertyId, category, recurring);
 
   const handleUnmatchTransaction = (transaction: BankTransaction) => {
     const current = bankingStateRef.current;
@@ -421,6 +497,13 @@ export const CashAccountsPage: React.FC<CashAccountsPageProps> = ({
         : latest.expensePayments,
       expenseObligations: result.expenseObligations ?? latest.expenseObligations,
     }), { expenseObligations: result.expenseObligations });
+  };
+
+  const handleResolveDuplicate = (transaction: BankTransaction, candidate: BankTransaction, confirmed: boolean) => {
+    const current = bankingStateRef.current;
+    const reconciliations = resolveBankTransactionDuplicate({ transactionId: transaction.id, candidateId: candidate.id,
+      confirmed, transactions: current.bankTransactions, reconciliations: current.bankTransactionReconciliations });
+    commitBankingState((latest) => ({ ...latest, bankTransactionReconciliations: reconciliations }));
   };
 
   const syncProviderTransactions = async (connection: BankConnection) => {
@@ -557,6 +640,14 @@ export const CashAccountsPage: React.FC<CashAccountsPageProps> = ({
         isIncludedInPortfolio
       ),
     }));
+  };
+
+  const handleResolveDuplicateAccount = (account: CashAccount, candidate: CashAccount, confirmed: boolean) => {
+    commitBankingState((current) => ({ ...current, cashAccounts: current.cashAccounts.map((item) => item.id !== account.id ? item : {
+      ...item,
+      duplicateOfCashAccountId: confirmed ? candidate.id : item.duplicateOfCashAccountId ?? null,
+      duplicateAccountRejections: confirmed ? item.duplicateAccountRejections : [...new Set([...(item.duplicateAccountRejections ?? []), candidate.id])],
+    }) }));
   };
 
   const handleConnectProvider = async () => {
@@ -813,6 +904,68 @@ export const CashAccountsPage: React.FC<CashAccountsPageProps> = ({
     }
   };
 
+  const requestSandboxConnectionCleanup = (connection: BankConnection) => {
+    setConnectionMessage(null);
+    const audit = auditTestConnectionCleanup(bankingStateRef.current, connection.id);
+    if (!audit.eligible) {
+      setConnectionMessage(t(
+        audit.reason === 'not-disconnected'
+          ? 'cashAccounts.deleteConnectionRequiresDisconnected'
+          : audit.reason === 'not-plaid-sandbox' || audit.reason === 'not-disposable-test-provider'
+          ? 'cashAccounts.deleteTestConnectionSandboxOnly'
+          : 'cashAccounts.deleteTestConnectionBlocked'
+      ));
+      return;
+    }
+    setSandboxCleanupConnectionId(connection.id);
+  };
+
+  const confirmSandboxConnectionCleanup = async () => {
+    const connectionId = sandboxCleanupConnectionId;
+    if (!connectionId || bankingAvailable !== true) return;
+    setConnectionMessage(null);
+    setSandboxCleanupConnectionId(null);
+    try {
+      await runConnectionOperation(connectionId, async () => {
+        const preflight = auditTestConnectionCleanup(bankingStateRef.current, connectionId);
+        if (!preflight.eligible) {
+          setConnectionMessage(t(
+            preflight.reason === 'not-disconnected'
+              ? 'cashAccounts.deleteConnectionRequiresDisconnected'
+              : preflight.reason === 'not-plaid-sandbox' || preflight.reason === 'not-disposable-test-provider'
+              ? 'cashAccounts.deleteTestConnectionSandboxOnly'
+              : 'cashAccounts.deleteTestConnectionBlocked'
+          ));
+          return;
+        }
+        const adapter = openBankingAdapters[preflight.connection.providerName];
+        await adapter.deleteTestConnectionData(preflight.connection);
+        let cleanupBlocked = false;
+        const next = commitBankingState((current) => {
+          const result = applyTestConnectionCleanup(current, connectionId);
+          cleanupBlocked = !result.ok;
+          return result.state;
+        });
+        if (cleanupBlocked || next.bankConnections.some((item) => item.id === connectionId)) {
+          setConnectionMessage(t('cashAccounts.deleteTestConnectionBlocked'));
+          return;
+        }
+        setSelectedAccountId((current) =>
+          current && next.cashAccounts.some((account) => account.id === current)
+            ? current
+            : next.cashAccounts[0]?.id ?? null
+        );
+        setConnectionMessage(t('cashAccounts.deleteTestConnectionSuccess'));
+      });
+    } catch (error) {
+      setConnectionMessage(
+        error instanceof Error
+          ? error.message
+          : t('cashAccounts.errors.deleteTestConnectionUnavailable')
+      );
+    }
+  };
+
   return (
     <>
       <div className="space-y-5">
@@ -964,6 +1117,15 @@ export const CashAccountsPage: React.FC<CashAccountsPageProps> = ({
                         </div>
                       </div>
                       <div className="mt-5 space-y-3">
+                        {findCashAccountDuplicateCandidates(selectedAccount, cashAccounts).map((candidate) => (
+                          <div key={candidate.id} className="rounded-xl border border-amber-300/70 p-3 text-sm">
+                            <p>{getCashAccountDisplayName(candidate)} · {candidate.institutionName} · {candidate.currency}</p>
+                            <div className="mt-2 flex gap-2">
+                              <button type="button" onClick={() => handleResolveDuplicateAccount(selectedAccount, candidate, true)} className="rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white">{t('cashAccounts.duplicateConfirm')}</button>
+                              <button type="button" onClick={() => handleResolveDuplicateAccount(selectedAccount, candidate, false)} className={`rounded-lg px-3 py-1.5 text-xs ${appButtonMutedClass}`}>{t('cashAccounts.duplicateReject')}</button>
+                            </div>
+                          </div>
+                        ))}
                         {[
                           [t('cashAccounts.currentBalance'), formatNativeCurrency(getCashAccountBalance(selectedAccount), selectedAccount.currency)],
                           [t('cashAccounts.availableBalance'), selectedAccount.availableBalance === null || selectedAccount.availableBalance === undefined ? t('common.notProvided') : formatNativeCurrency(selectedAccount.availableBalance, selectedAccount.currency)],
@@ -1022,6 +1184,10 @@ export const CashAccountsPage: React.FC<CashAccountsPageProps> = ({
                 );
                 const transactionsConsentRequired =
                   transactionSyncState?.errorCode === 'ADDITIONAL_CONSENT_REQUIRED';
+                const disposableTestConnectionKind = getDisposableTestConnectionKind(connection);
+                const isPlaidSandboxTestConnection = disposableTestConnectionKind === 'plaid-sandbox';
+                const isInternalTestConnection = disposableTestConnectionKind === 'internal-mock';
+                const isDisposableTestConnection = isPlaidSandboxTestConnection || isInternalTestConnection;
                 return (
                 <div key={connection.id} className={`${appPanelInsetClass} rounded-[24px] p-5`}>
                   <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
@@ -1037,7 +1203,8 @@ export const CashAccountsPage: React.FC<CashAccountsPageProps> = ({
                        <button type="button" disabled={bankingAvailable !== true || refreshingConnectionIds.has(connection.id)} onClick={() => void handleReconnectConnection(connection)} className={`inline-flex items-center gap-2 rounded-xl px-4 py-2.5 ${appButtonMutedClass} ${appTextStrongClass}`}><Link2 className="h-4 w-4" />{t(getBankConnectionReconnectMode(connection) === 'connect-again' ? 'common.connectAgain' : 'common.reconnect')}</button>
                        {transactionsConsentRequired && connection.connectionStatus !== 'disconnected' ? <button type="button" disabled={bankingAvailable !== true || refreshingConnectionIds.has(connection.id)} onClick={() => void handleEnableTransactions(connection)} className={`inline-flex items-center gap-2 rounded-xl px-4 py-2.5 ${appButtonPrimaryClass}`}><ShieldCheck className="h-4 w-4" />{t('cashAccounts.enableTransactions')}</button> : null}
                        <button type="button" disabled={bankingAvailable !== true || refreshingConnectionIds.has(connection.id)} onClick={() => void handleDisconnectConnection(connection)} className={`inline-flex items-center gap-2 rounded-xl px-4 py-2.5 ${appButtonMutedClass} text-rose-600 dark:text-rose-300`}><Unlink className="h-4 w-4" />{t('common.disconnect')}</button>
-                       {connection.connectionStatus === 'disconnected' ? <button type="button" disabled={bankingAvailable !== true || refreshingConnectionIds.has(connection.id)} onClick={() => void handleDeleteConnection(connection)} className={`inline-flex items-center gap-2 rounded-xl px-4 py-2.5 ${appButtonMutedClass} text-rose-600 dark:text-rose-300`}><Trash2 className="h-4 w-4" />{t('cashAccounts.deleteConnection')}</button> : null}
+                         {connection.connectionStatus === 'disconnected' && isDisposableTestConnection ? <button type="button" disabled={bankingAvailable !== true || refreshingConnectionIds.has(connection.id)} onClick={() => requestSandboxConnectionCleanup(connection)} className={`inline-flex items-center gap-2 rounded-xl px-4 py-2.5 ${appButtonMutedClass} text-rose-600 dark:text-rose-300`}><Trash2 className="h-4 w-4" />{t('cashAccounts.deleteTestConnection')}</button> : null}
+                         {connection.connectionStatus === 'disconnected' && !isDisposableTestConnection ? <button type="button" disabled={bankingAvailable !== true || refreshingConnectionIds.has(connection.id)} onClick={() => void handleDeleteConnection(connection)} className={`inline-flex items-center gap-2 rounded-xl px-4 py-2.5 ${appButtonMutedClass} text-rose-600 dark:text-rose-300`}><Trash2 className="h-4 w-4" />{t('cashAccounts.deleteConnection')}</button> : null}
                     </div>
                   </div>
                   <div className="mt-4 grid gap-3 sm:grid-cols-4">
@@ -1063,9 +1230,18 @@ export const CashAccountsPage: React.FC<CashAccountsPageProps> = ({
                onSyncMock={bankingAvailable === true && mockConnection ? () => void handleRefreshConnection(mockConnection) : undefined}
               isSyncing={Boolean(mockConnection && refreshingConnectionIds.has(mockConnection.id))}
               onConfirmMatch={handleConfirmTransaction}
+              onConfirmRuleSuggestion={handleConfirmRuleSuggestion}
+              onApplyHistoricalRule={handleApplyHistoricalRule}
               onCategorize={handleCategorizeTransaction}
+              rules={bankTransactionRules}
+              onUpdateRules={onUpdateBankTransactionRules ? updateRules : undefined}
               onIgnore={handleIgnoreTransaction}
               onUnmatch={handleUnmatchTransaction}
+              importSummary={importSummary}
+              automaticReconciliationEnabled={settings.automaticReconciliationEnabled === true}
+              onAutomaticReconciliationChange={(enabled) => updateSettings({ automaticReconciliationEnabled: enabled,
+                automaticReconciliationEnabledAt: enabled ? new Date().toISOString() : undefined })}
+              onResolveDuplicate={handleResolveDuplicate}
               language={settings.language}
               t={t}
             />
@@ -1143,6 +1319,20 @@ export const CashAccountsPage: React.FC<CashAccountsPageProps> = ({
             <div className="mt-6 flex justify-end gap-2">
               <button type="button" onClick={() => { statementParseGenerationRef.current++; setStatement(null); setStatementBusy(false); setShowStatementImport(false); }} className={`rounded-xl px-4 py-2.5 ${appButtonMutedClass} ${appTextStrongClass}`}>{t('cashAccounts.statementImport.cancel')}</button>
               <button type="button" disabled={!statement || statementBusy} onClick={confirmStatementImport} className={`rounded-xl px-4 py-2.5 ${appButtonPrimaryClass}`}>{t('cashAccounts.statementImport.confirm')}</button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {sandboxCleanupConnectionId ? (
+        <div className="fixed inset-0 z-[90] flex items-center justify-center bg-slate-950/60 p-4" role="dialog" aria-modal="true" aria-labelledby="sandbox-cleanup-title">
+          <div className={`${appPanelClass} w-full max-w-lg rounded-[26px] p-5 sm:p-6`}>
+            <h2 id="sandbox-cleanup-title" className={`text-xl font-semibold ${appTextStrongClass}`}>{t('cashAccounts.deleteTestConnectionTitle')}</h2>
+            <p className={`mt-3 text-sm leading-6 ${appTextMutedClass}`}>{t('cashAccounts.deleteTestConnectionConfirm')}</p>
+            <p className="mt-3 text-sm font-medium text-rose-700 dark:text-rose-300">{t('cashAccounts.deleteTestConnectionIrreversible')}</p>
+            <div className="mt-6 flex justify-end gap-2">
+              <button type="button" onClick={() => setSandboxCleanupConnectionId(null)} className={`rounded-xl px-4 py-2.5 ${appButtonMutedClass} ${appTextStrongClass}`}>{t('common.cancel')}</button>
+              <button type="button" onClick={() => void confirmSandboxConnectionCleanup()} className="rounded-xl bg-rose-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-rose-700">{t('cashAccounts.deleteTestConnectionConfirmAction')}</button>
             </div>
           </div>
         </div>

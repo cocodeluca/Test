@@ -20,7 +20,6 @@ import {
   persistAuthenticatedServerUser,
   restoreDemoLocalSession,
   safeJsonParse,
-  saveUserPortfolio,
   saveUserSettings,
   startDemoLocalSession,
   type LocalAccountUser,
@@ -193,7 +192,6 @@ export const useAuthBootstrapController = () => {
   };
 
   const handleLogout = async (backup: UserAccountBackup) => {
-    if (currentUser) await saveUserPortfolio(currentUser.id, backup.portfolio);
     await saveBackupToServer(backup).catch(() => undefined);
 
     if (authenticationAuthority === 'server') await logoutServerAccount();

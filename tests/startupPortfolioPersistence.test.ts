@@ -160,7 +160,7 @@ test('hydrated baseline skips its initial write and a later property edit persis
     }),
     'persist'
   );
-  await saveUserPortfolio(userId, editedPortfolio);
+  await saveUserPortfolio(userId, editedPortfolio, (await loadUserPortfolioHydrationSnapshot(userId)).revision);
 
   const reloaded = (await loadUserPortfolio(userId));
   assert.equal(storage.writes, writesAfterHydration);
@@ -209,7 +209,7 @@ test('genuinely empty account accepts hydration and persists its first portfolio
     }),
     'persist'
   );
-  await saveUserPortfolio(userId, firstEdit);
+  await saveUserPortfolio(userId, firstEdit, (await loadUserPortfolioHydrationSnapshot(userId)).revision);
   assert.deepEqual((await loadUserPortfolio(userId)).properties.map((property) => property.id), [mockProperties[0].id]);
 });
 

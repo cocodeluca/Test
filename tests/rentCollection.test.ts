@@ -2,8 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Lease, Property, RentPayment, RentReceivable } from '../src/common/types';
 import {
+  allocateExistingRentPayment,
+  reassignExistingRentAllocation,
   buildRentReceivableViews,
   createManualRentPayment,
+  createManualPaymentAgainstOutstanding,
   deriveRentReceivableStatus,
   detectRentPaymentGaps,
   generateRentReceivables,
@@ -13,6 +16,62 @@ import {
   summarizeOverdueRentByProperty,
   summarizeRentPeriod,
 } from '../src/common/utils/rentCollection';
+
+test('existing unallocated payment can be assigned in parts without changing its identity or overstating received rent', () => {
+  const august = makeReceivable('2026-08');
+  const september = makeReceivable('2026-09');
+  const payment = createManualRentPayment({ id: 'existing', receivable: august, amount: 1000,
+    receivedDate: '2026-09-10', allocations: [] });
+  const first = allocateExistingRentPayment(payment, august, [payment], [august, september]);
+  assert.ok(first);
+  assert.equal(first.id, payment.id);
+  assert.equal(first.allocations[0].amount, 830);
+  const second = allocateExistingRentPayment(first, september, [first], [august, september]);
+  assert.ok(second);
+  assert.equal(second.allocations[1].amount, 170);
+  const views = buildRentReceivableViews([august, september], [second], [makeProperty()], new Date(2026, 8, 12));
+  assert.equal(summarizeRentPeriod(views, '2026-08').receivedAmount, 830);
+  assert.equal(summarizeRentPeriod(views, '2026-09').receivedAmount, 170);
+  assert.equal(summarizeRentPeriod(views, '2026-09').outstandingAmount, 660);
+  assert.equal(allocateExistingRentPayment(second, september, [second], [august, september]), null);
+  assert.equal(allocateExistingRentPayment(payment, { ...august, leaseId: 'other' }, [payment], [august]), null);
+});
+
+test('manual recording allocates only the outstanding balance and retains excess as unallocated', () => {
+  const receivable = makeReceivable('2026-09');
+  const existing = pay(receivable, 500, '2026-09-03', 'first');
+  const next = createManualPaymentAgainstOutstanding({ id: 'second', receivable,
+    receivedDate: '2026-09-05', amount: 500 }, [existing]);
+  assert.ok(next);
+  assert.deepEqual(next.allocations, [{ receivableId: receivable.id, amount: 330 }]);
+  assert.equal(next.amount - next.allocations[0].amount, 170);
+  const view = buildRentReceivableViews([receivable], [existing, next], [makeProperty()]);
+  assert.equal(summarizeRentPeriod(view, '2026-09').receivedAmount, 830);
+  assert.equal(createManualPaymentAgainstOutstanding({ receivable, receivedDate: '2026-09-06', amount: 1 }, [existing, next]), null);
+});
+
+test('moving an existing allocation corrects the period without changing payment identity or total money', () => {
+  const august = makeReceivable('2026-08');
+  const september = makeReceivable('2026-09');
+  const payment = pay(august, 600, '2026-09-10', 'misassigned');
+  const moved = reassignExistingRentAllocation(payment, 0, september, [payment], [august, september]);
+  assert.ok(moved);
+  assert.equal(moved.id, payment.id);
+  assert.equal(moved.amount, payment.amount);
+  assert.deepEqual(moved.allocations, [{ receivableId: september.id, amount: 600 }]);
+  const views = buildRentReceivableViews([august, september], [moved], [makeProperty()]);
+  assert.equal(summarizeRentPeriod(views, '2026-08').receivedAmount, 0);
+  assert.equal(summarizeRentPeriod(views, '2026-09').receivedAmount, 600);
+  const alreadyPaid = pay(september, 630, '2026-09-03', 'prior-september');
+  const partialMove = reassignExistingRentAllocation(payment, 0, september,
+    [payment, alreadyPaid], [august, september]);
+  assert.deepEqual(partialMove?.allocations, [
+    { receivableId: august.id, amount: 400 }, { receivableId: september.id, amount: 200 },
+  ]);
+  assert.equal(reassignExistingRentAllocation(moved, 0, september, [moved], [august, september]), null);
+  assert.equal(reassignExistingRentAllocation({ ...payment, source: 'bank_sync' }, 0, september,
+    [{ ...payment, source: 'bank_sync' }], [august, september]), null);
+});
 
 const makeLease = (overrides: Partial<Lease> = {}): Lease => ({
   id: 'lease-1',

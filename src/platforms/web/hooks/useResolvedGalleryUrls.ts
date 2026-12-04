@@ -2,6 +2,13 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { releaseGalleryMediaUrl, resolveGalleryMediaUrl } from '../services/galleryMediaStore';
 import { GALLERY_SAFE_MODE } from '../utils/gallerySafeMode';
 
+type PropertyGallerySource = {
+  id: string;
+  imageUrl: string;
+  imageUrls?: string[];
+  primaryImageIndex?: number;
+};
+
 const areUrlListsEqual = (left: string[], right: string[]): boolean =>
   left.length === right.length && left.every((value, index) => value === right[index]);
 
@@ -50,7 +57,7 @@ export const normalizeGalleryUrls = (urls: unknown[]): string[] => {
   return nextUrls;
 };
 
-export const useResolvedGalleryUrls = (urls: string[]) => {
+export const useResolvedGalleryUrls = (urls: string[], preservePositions = false) => {
   const urlsKey = urls.join('\u0001');
   const normalizedUrls = useMemo(() => normalizeGalleryUrls(urls), [urlsKey]);
   const [resolvedUrls, setResolvedUrls] = useState<string[]>(GALLERY_SAFE_MODE ? [] : normalizedUrls);
@@ -82,7 +89,9 @@ export const useResolvedGalleryUrls = (urls: string[]) => {
       );
 
       if (!cancelled) {
-        const normalizedNextUrls = nextUrls.filter((url): url is string => typeof url === 'string' && url.trim().length > 0);
+        const normalizedNextUrls = preservePositions
+          ? nextUrls.map((url) => (typeof url === 'string' ? url.trim() : ''))
+          : nextUrls.filter((url): url is string => typeof url === 'string' && url.trim().length > 0);
 
         if (!areUrlListsEqual(resolvedUrlsRef.current, normalizedNextUrls)) {
           if (typeof console !== 'undefined') {
@@ -103,7 +112,44 @@ export const useResolvedGalleryUrls = (urls: string[]) => {
       cancelled = true;
       normalizedUrls.forEach(releaseGalleryMediaUrl);
     };
-  }, [normalizedUrls]);
+  }, [normalizedUrls, preservePositions]);
 
   return resolvedUrls;
+};
+
+export const useResolvedPropertyPrimaryImageUrls = (properties: PropertyGallerySource[]) => {
+  const galleryRefsByPropertyId = useMemo(
+    () => properties.map((property) => ({
+      id: property.id,
+      refs: normalizeGalleryUrls(
+        Array.isArray(property.imageUrls) && property.imageUrls.length > 0
+          ? property.imageUrls
+          : property.imageUrl
+            ? [property.imageUrl]
+            : []
+      ),
+      primaryImageIndex: property.primaryImageIndex,
+    })),
+    [properties]
+  );
+  const resolvedGalleryUrls = useResolvedGalleryUrls(
+    galleryRefsByPropertyId.flatMap(({ refs }) => refs),
+    true
+  );
+
+  return useMemo(() => {
+    const primaryImageUrls = new Map<string, string>();
+    let resolvedOffset = 0;
+
+    galleryRefsByPropertyId.forEach(({ id, refs, primaryImageIndex }) => {
+      const resolvedUrls = resolvedGalleryUrls
+        .slice(resolvedOffset, resolvedOffset + refs.length)
+        .filter((url) => url.length > 0);
+      resolvedOffset += refs.length;
+      const selectedIndex = primaryImageIndex === undefined ? -1 : primaryImageIndex;
+      primaryImageUrls.set(id, resolvedUrls[selectedIndex] || resolvedUrls[0] || '');
+    });
+
+    return primaryImageUrls;
+  }, [galleryRefsByPropertyId, resolvedGalleryUrls]);
 };

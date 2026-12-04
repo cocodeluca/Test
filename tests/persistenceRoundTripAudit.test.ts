@@ -6,6 +6,7 @@ import type { Property } from '../src/common/types';
 import { addMortgageRelationship } from '../src/common/utils/mortgageRelationships';
 import {
   loadUserPortfolio,
+  loadUserPortfolioHydrationSnapshot,
   saveUserPortfolio,
   serializeUserPortfolioForPersistence,
   type UserPortfolioData,
@@ -43,6 +44,7 @@ const makePortfolio = (overrides: Partial<UserPortfolioData> = {}): UserPortfoli
   bankConnections: [],
   bankTransactions: [],
   bankTransactionReconciliations: [],
+  bankTransactionRules: [],
   bankTransactionSyncStates: [],
   investmentAccounts: [],
   opportunities: [],
@@ -165,8 +167,8 @@ test('consecutive property snapshots persist only the complete latest version an
     ...afterFirstEdit,
     properties: [{ ...afterFirstEdit.properties[0], currentEstimatedValue: 777_777 }, second],
   };
-  await saveUserPortfolio(userId, afterFirstEdit);
-  await saveUserPortfolio(userId, afterFinalEdit);
+  await saveUserPortfolio(userId, afterFirstEdit, (await loadUserPortfolioHydrationSnapshot(userId)).revision);
+  await saveUserPortfolio(userId, afterFinalEdit, (await loadUserPortfolioHydrationSnapshot(userId)).revision);
 
   const reloaded = (await loadUserPortfolio(userId));
   assert.deepEqual(reloaded, afterFinalEdit);

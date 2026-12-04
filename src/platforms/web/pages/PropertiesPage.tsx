@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { ChevronDown, Plus } from 'lucide-react';
+import { ChevronDown, Edit, Plus } from 'lucide-react';
 import { PropertyFormNew } from '../components/PropertyFormNew';
 import { PropertySectionEditModal, type PropertySectionEditorKey } from '../components/PropertySectionEditModal';
 import { TaxAssumptionsEditModal } from '../components/TaxAssumptionsEditModal';
@@ -13,6 +13,7 @@ import { SectionCrashBoundary } from '../components/SectionCrashBoundary';
 import { ExpenseObligation, ExpensePayment, Mortgage, Property, PropertyExpenseRule, RentPayment, RentReceivable } from '../../../common/types';
 import { calculateAllPropertyMetrics, findMortgageByProperty } from '../../../common/utils/calculations';
 import { getSettingsCurrencyRates } from '../../../common/utils/fxRates';
+import { useResolvedPropertyPrimaryImageUrls } from '../hooks/useResolvedGalleryUrls';
 import { buildPropertyDirectoryItems } from './propertiesDirectoryViewModel';
 import {
   appButtonPrimaryClass,
@@ -206,9 +207,10 @@ export const PropertiesPage: React.FC<PropertiesPageProps> = ({
     () => calculateAllPropertyMetrics(safeProperties, safeMortgages, settings.currency, getSettingsCurrencyRates(settings)),
     [safeMortgages, safeProperties, settings]
   );
+  const resolvedPrimaryImageUrls = useResolvedPropertyPrimaryImageUrls(safeProperties);
   const directoryItems = useMemo(
-    () => buildPropertyDirectoryItems(safeProperties, propertyMetrics, safeMortgages),
-    [propertyMetrics, safeMortgages, safeProperties]
+    () => buildPropertyDirectoryItems(safeProperties, propertyMetrics, safeMortgages, resolvedPrimaryImageUrls),
+    [propertyMetrics, resolvedPrimaryImageUrls, safeMortgages, safeProperties]
   );
 
   useEffect(() => {
@@ -386,8 +388,8 @@ export const PropertiesPage: React.FC<PropertiesPageProps> = ({
 
   return (
     <div className="space-y-4 md:space-y-5">
-      <div className="flex flex-col gap-3 md:flex-row md:items-end md:gap-4">
-        <div className="min-w-0">
+      <div className="mx-auto flex w-full max-w-[1580px] flex-col gap-3 md:flex-row md:items-end md:gap-4">
+        {!showPropertyDetail ? <div className="min-w-0">
           <h1 className={`text-[1.65rem] font-semibold tracking-[-0.04em] md:text-[2.25rem] ${appTextStrongClass}`}>{t('properties.title')}</h1>
           <p className={`mt-1.5 text-[13px] leading-5 md:text-sm ${appTextMutedClass}`}>
             {t(
@@ -398,7 +400,7 @@ export const PropertiesPage: React.FC<PropertiesPageProps> = ({
             )}{' '}
             - {t('properties.managePortfolio')}
           </p>
-        </div>
+        </div> : null}
         {showPropertyDetail ? <div className="flex min-w-0 flex-1 justify-start md:justify-start">
           <PortfolioItemSelect
             ariaLabel={t('properties.selectorTitle')}
@@ -408,7 +410,16 @@ export const PropertiesPage: React.FC<PropertiesPageProps> = ({
           />
         </div> : <div className="hidden flex-1 md:block" />}
         <div className="relative flex shrink-0 md:justify-end">
-          <details className="group relative">
+          {showPropertyDetail ? (
+            <button
+              type="button"
+              onClick={() => selectedProperty && handleOpenEditForm(selectedProperty)}
+              className={`inline-flex min-h-[36px] items-center gap-2 rounded-xl px-3 py-1.5 text-[12px] font-medium ${appButtonPrimaryClass}`}
+            >
+              <Edit className="h-4 w-4" />
+              <span>{t('common.edit')}</span>
+            </button>
+          ) : <details className="group relative">
             <summary
               data-tutorial-id="properties-add"
               className={`inline-flex min-h-[42px] cursor-pointer list-none items-center justify-center gap-2 rounded-xl px-4 py-2 text-[13px] font-medium ${appButtonPrimaryClass} ${tutorialTargetId === 'properties-add' ? 'app-tutorial-target' : ''}`}
@@ -435,7 +446,7 @@ export const PropertiesPage: React.FC<PropertiesPageProps> = ({
                 </button>
               ) : null}
             </div>
-          </details>
+          </details>}
         </div>
       </div>
 

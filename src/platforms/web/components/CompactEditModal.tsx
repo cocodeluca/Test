@@ -28,6 +28,7 @@ interface CompactEditModalProps {
   children: React.ReactNode;
   footer?: React.ReactNode;
   sectionsAreLocked?: boolean;
+  verticalSectionsNav?: boolean;
 }
 
 export const CompactEditModal: React.FC<CompactEditModalProps> = ({
@@ -47,6 +48,7 @@ export const CompactEditModal: React.FC<CompactEditModalProps> = ({
   children,
   footer,
   sectionsAreLocked = false,
+  verticalSectionsNav = false,
 }) => {
   const widthClassName = mode === 'full' ? fullWidthClassName : sectionWidthClassName;
   const hasSectionNav = sections.length > 0 && activeSection && onSectionChange;
@@ -87,6 +89,7 @@ export const CompactEditModal: React.FC<CompactEditModalProps> = ({
           </div>
 
           {hasSectionNav || hasModeToggle ? (
+            verticalSectionsNav ? null : (
             <div className="flex flex-col gap-3 border-t border-[rgba(214,224,234,0.92)] px-5 py-4 sm:flex-row sm:items-center sm:justify-between sm:px-7">
               {hasSectionNav ? (
                 <div className="-mx-1 flex gap-2 overflow-x-auto px-1 pb-1">
@@ -152,14 +155,24 @@ export const CompactEditModal: React.FC<CompactEditModalProps> = ({
                 </div>
               ) : null}
             </div>
+            )
           ) : null}
         </div>
 
         <div
           className={`flex min-h-0 flex-1 overflow-hidden ${
-            aside ? 'xl:grid xl:grid-cols-[minmax(0,1fr)_320px]' : ''
+            verticalSectionsNav ? (aside ? 'xl:grid xl:grid-cols-[220px_minmax(0,1fr)_260px]' : 'xl:grid xl:grid-cols-[220px_minmax(0,1fr)]') : aside ? 'xl:grid xl:grid-cols-[minmax(0,1fr)_320px]' : ''
           }`}
         >
+          {verticalSectionsNav && hasSectionNav ? <nav aria-label="Property sections" className={`hidden min-h-0 overflow-y-auto border-r p-3 xl:block ${appBorderClass}`}>
+            <div className="space-y-1">{sections.map((section) => {
+              const isActive = section.id === activeSection;
+              const isDisabled = sectionsAreLocked && !isActive;
+              return <button key={section.id} type="button" disabled={isDisabled} onClick={() => !isDisabled && onSectionChange(section.id)} className={`flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-left text-sm font-medium ${isActive ? 'bg-blue-50 text-blue-900' : 'text-[var(--app-text-muted)] hover:bg-slate-50'} ${isDisabled ? 'opacity-50' : ''}`}>
+                <span>{section.label}</span>{sectionStatusById?.[section.id]?.unsaved ? <span className="h-2 w-2 rounded-full bg-amber-400" aria-label="Unsaved changes" /> : null}
+              </button>;
+            })}</div>
+          </nav> : null}
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
             <div className="modal-scroll-body min-h-0 flex-1">{children}</div>
             {footer ? (

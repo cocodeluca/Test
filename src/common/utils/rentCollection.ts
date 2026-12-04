@@ -216,6 +216,51 @@ export const getAllocatedAmount = (receivableId: string, payments: RentPayment[]
     0
   );
 
+/** Move only the unallocated part of an existing payment into a canonical rent period. */
+export const allocateExistingRentPayment = (
+  payment: RentPayment,
+  receivable: RentReceivable,
+  payments: RentPayment[],
+  receivables: RentReceivable[]
+): RentPayment | null => {
+  if (payment.source === 'bank_sync' || payment.propertyId !== receivable.propertyId || payment.leaseId !== receivable.leaseId ||
+    payment.currency !== receivable.currency || !Number.isFinite(payment.amount) || payment.amount <= 0) return null;
+  const allocated = payment.allocations.reduce((sum, item) => sum + item.amount, 0);
+  const available = payment.amount - allocated;
+  const outstanding = receivable.expectedAmount - getAllocatedAmount(receivable.id, payments);
+  if (!Number.isFinite(allocated) || payment.allocations.some(item => !Number.isFinite(item.amount) || item.amount < 0 ||
+    !receivables.some(target => target.id === item.receivableId && target.propertyId === payment.propertyId &&
+      target.leaseId === payment.leaseId && target.currency === payment.currency)) ||
+    available <= 0.01 || outstanding <= 0.01) return null;
+  const amount = Math.min(available, outstanding);
+  return { ...payment, allocations: [...payment.allocations, { receivableId: receivable.id, amount }] };
+};
+
+/** Correct a period assignment while preserving the payment and its total allocated amount. */
+export const reassignExistingRentAllocation = (
+  payment: RentPayment,
+  allocationIndex: number,
+  target: RentReceivable,
+  payments: RentPayment[],
+  receivables: RentReceivable[]
+): RentPayment | null => {
+  const allocation = payment.allocations[allocationIndex];
+  if (!allocation || payment.source === 'bank_sync' || allocation.receivableId === target.id ||
+    payment.propertyId !== target.propertyId || payment.leaseId !== target.leaseId ||
+    payment.currency !== target.currency || !receivables.some(item => item.id === allocation.receivableId &&
+      item.propertyId === payment.propertyId && item.leaseId === payment.leaseId && item.currency === payment.currency) ||
+    !Number.isFinite(allocation.amount) || allocation.amount <= 0) return null;
+  const outstanding = target.expectedAmount - getAllocatedAmount(target.id, payments);
+  if (!Number.isFinite(outstanding) || outstanding <= 0.01) return null;
+  const moved = Math.min(allocation.amount, outstanding);
+  const allocations = payment.allocations.flatMap((item, index) => index !== allocationIndex ? [item]
+    : item.amount - moved > 0.01 ? [{ ...item, amount: item.amount - moved }] : []);
+  const existingTarget = allocations.findIndex(item => item.receivableId === target.id);
+  if (existingTarget >= 0) allocations[existingTarget] = { ...allocations[existingTarget], amount: allocations[existingTarget].amount + moved };
+  else allocations.push({ receivableId: target.id, amount: moved });
+  return { ...payment, allocations };
+};
+
 const addCalendarDays = (isoDate: string, days: number) => {
   const parsed = parseCivilDate(isoDate);
   if (!parsed) return null;
@@ -342,3 +387,13 @@ export const createManualRentPayment = (args: {
   allocations: args.allocations ?? [{ receivableId: args.receivable.id, amount: args.amount }],
   createdAt: args.createdAt ?? new Date().toISOString(),
 });
+
+export const createManualPaymentAgainstOutstanding = (
+  args: Omit<Parameters<typeof createManualRentPayment>[0], 'allocations'>,
+  payments: RentPayment[]
+): RentPayment | null => {
+  const outstanding = Math.max(0, args.receivable.expectedAmount - getAllocatedAmount(args.receivable.id, payments));
+  if (!Number.isFinite(args.amount) || args.amount <= 0 || outstanding <= 0) return null;
+  return createManualRentPayment({ ...args,
+    allocations: [{ receivableId: args.receivable.id, amount: Math.min(args.amount, outstanding) }] });
+};

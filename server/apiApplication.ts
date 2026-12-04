@@ -652,6 +652,28 @@ const handleDeleteOpenBankingConnection = async (
   json(response, 200, result);
 };
 
+const handleDeletePlaidSandboxTestConnection = async (
+  request: IncomingMessage,
+  response: ServerResponse,
+  service: OpenBankingService,
+  authenticator: OpenBankingRequestAuthenticator
+) => {
+  assertSameOriginRequest(request);
+  assertJsonRequest(request);
+  const principal = await authenticator.authenticate(request);
+  const body = await readJsonBody<OpenBankingConnectionBody>(request);
+  if (!body.connectionId) {
+    json(response, 400, { error: 'connectionId is required.' });
+    return;
+  }
+  const result = await service.deleteSandboxTestConnection(
+    principal,
+    body.connectionId,
+    parseConnectionEnvironment(body.connectionEnvironment)
+  );
+  json(response, 200, result);
+};
+
 export interface BrokerApiPluginOptions {
   accountBackupStore?: AccountBackupStore;
   authService?: ServerAuthService;
@@ -832,6 +854,10 @@ export const createBrokerApiApplication = (
         request, response, openBankingService!, openBankingAuthenticator)),
     bankingRoute('/api/open-banking/connection/delete', 'POST', 'connection-delete',
       (request, response) => handleDeleteOpenBankingConnection(
+        request, response, openBankingService!, openBankingAuthenticator)),
+    bankingRoute('/api/open-banking/sandbox-connection/delete-test-data', 'POST',
+      'sandbox-connection-delete-test-data',
+      (request, response) => handleDeletePlaidSandboxTestConnection(
         request, response, openBankingService!, openBankingAuthenticator)),
     bankingRoute('/api/open-banking/preflight', 'POST', 'preflight',
       (request, response) => handleOpenBankingPreflight(

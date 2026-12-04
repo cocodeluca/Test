@@ -178,22 +178,9 @@ export const calculateRecurringExpenseActualTrailing12Months = (
     })
     .reduce((sum, payment) => sum + payment.amount, 0);
 
-  if (historyTotal > 0) {
-    return historyTotal;
-  }
-
-  if (expense.lastPaymentDate) {
-    const lastPaymentDate = new Date(expense.lastPaymentDate);
-    if (!Number.isNaN(lastPaymentDate.getTime()) && lastPaymentDate >= trailingStart) {
-      return annualizeAmount(
-        expense.lastKnownAmount,
-        expense.billingFrequency,
-        expense.customBillingFrequencyMonths
-      );
-    }
-  }
-
-  return 0;
+  // Actuals are strictly the payments recorded in the window. Last known amounts
+  // and billing cadence belong to projections and must not be annualized as actuals.
+  return historyTotal;
 };
 
 export const calculateRecurringExpenseProjectedNext12Months = (

@@ -1,9 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, BarChart3, CalendarDays, CheckCircle2, ChevronLeft, ChevronRight, CreditCard, Settings2, Trash2, X } from 'lucide-react';
-import type { Property, RentPayment, RentReceivable, RentReceivableStatus } from '../../../common/types';
+import type { BankTransaction, BankTransactionReconciliation, Property, RentPayment, RentReceivable, RentReceivableStatus } from '../../../common/types';
 import {
   buildRentReceivableViews,
-  createManualRentPayment,
+  allocateExistingRentPayment,
+  reassignExistingRentAllocation,
+  createManualPaymentAgainstOutstanding,
   generateRentReceivables,
   shiftRentPeriod,
   summarizeRentPeriod,
@@ -11,6 +13,7 @@ import {
   toRentPeriod,
 } from '../../../common/utils/rentCollection';
 import { getActiveLease } from '../../../common/utils/leaseUpdates';
+import { getBankReconciliationView, type BankReconciliationContext } from '../../../common/utils/bankReconciliation';
 import { formatCurrencyValue } from '../../../common/utils/formatting';
 import { getSettingsCurrencyRates } from '../../../common/utils/fxRates';
 import { useSettings } from '../context/SettingsContext';
@@ -28,6 +31,9 @@ interface RentCollectionPageProps {
   properties: Property[];
   receivables: RentReceivable[];
   payments: RentPayment[];
+  bankTransactions?: BankTransaction[];
+  bankReconciliations?: BankTransactionReconciliation[];
+  bankReconciliationContext?: BankReconciliationContext;
   onUpdate: (receivables: RentReceivable[], payments: RentPayment[]) => void;
   onOpenProperties?: (propertyId?: string, setup?: { propertyIds: string[]; currentIndex: number }) => void;
 }
@@ -51,6 +57,9 @@ export const RentCollectionPage: React.FC<RentCollectionPageProps> = ({
   properties,
   receivables,
   payments,
+  bankTransactions = [],
+  bankReconciliations = [],
+  bankReconciliationContext,
   onUpdate,
   onOpenProperties,
 }) => {
@@ -60,6 +69,8 @@ export const RentCollectionPage: React.FC<RentCollectionPageProps> = ({
   const [selectedPeriod, setSelectedPeriod] = useState(currentPeriod);
   const [paymentModal, setPaymentModal] = useState<{ initialReceivableId?: string } | null>(null);
   const [reviewPropertyId, setReviewPropertyId] = useState<string | null>(null);
+  const [allocationTargets, setAllocationTargets] = useState<Record<string, string>>({});
+  const [reassignmentTargets, setReassignmentTargets] = useState<Record<string, string>>({});
   const reviewReturnFocusRef = useRef<HTMLButtonElement | null>(null);
   const throughPeriod = selectedPeriod > currentPeriod ? selectedPeriod : currentPeriod;
   const generatedReceivables = useMemo(
@@ -77,9 +88,32 @@ export const RentCollectionPage: React.FC<RentCollectionPageProps> = ({
   });
   const attention = summarizeOverdueRentByProperty(views);
   const propertyById = new Map(properties.map((property) => [property.id, property]));
-  const missingDueDay = properties.filter((property) => {
+  const linkedBankPaymentIds = new Set(bankReconciliations.filter(item => item.status === 'matched' && item.paymentId)
+    .map(item => item.paymentId));
+  const activeRentalProperties = properties.filter(property => {
     const lease = getActiveLease(property);
-    return lease?.active && !lease.rentDueDay;
+    return Boolean(lease?.active && lease.monthlyRent > 0);
+  });
+  const missingDueDay = activeRentalProperties.filter((property) => {
+    const lease = getActiveLease(property);
+    const dueDay = lease?.rentDueDay;
+    return lease?.active && (!Number.isInteger(dueDay) || (dueDay ?? 0) < 1 || (dueDay ?? 0) > 31);
+  });
+  const unreconciledRentByProperty = new Map<string, number>();
+  bankTransactions.forEach(transaction => {
+    const reconciliation = bankReconciliations.find(item => item.bankTransactionId === transaction.id);
+    const view = bankReconciliationContext
+      ? getBankReconciliationView(transaction, bankReconciliations, bankReconciliationContext) : null;
+    const propertyId = reconciliation?.classification?.category === 'RENT'
+      ? reconciliation.classification.propertyId
+      : view?.suggestion?.targetType === 'rent-receivable' ? view.suggestion.propertyId
+        : view?.learningSuggestion?.category === 'RENT' ? view.learningSuggestion.propertyId : null;
+    if (propertyId && transaction.amount > 0 && !transaction.pending &&
+      (!view ? reconciliation?.status === 'unmatched' || reconciliation?.status === 'suggested'
+        : view.status === 'unmatched' || view.status === 'suggested') &&
+      (!transaction.lifecycleStatus || transaction.lifecycleStatus === 'active')) {
+      unreconciledRentByProperty.set(propertyId, (unreconciledRentByProperty.get(propertyId) ?? 0) + 1);
+    }
   });
   const primaryCurrency = settings.currency;
   const money = (amount: number, currency = primaryCurrency) =>
@@ -90,7 +124,11 @@ export const RentCollectionPage: React.FC<RentCollectionPageProps> = ({
     { label: t('rentCollectionUi.outstandingRent'), value: money(summary.outstandingAmount), helper: t('rentCollectionUi.outstandingRentHelp'), icon: AlertTriangle, tone: summary.outstandingAmount > 0 ? 'text-amber-600 dark:text-amber-300' : 'text-slate-500', iconSurface: 'bg-amber-50 text-amber-600 dark:bg-amber-500/10 dark:text-amber-300' },
     { label: t('rentCollectionUi.paidExpected'), value: `${summary.paidCount} / ${summary.expectedCount}`, helper: t('rentCollectionUi.paidExpectedHelp'), icon: BarChart3, tone: summary.expectedCount > 0 && summary.paidCount === summary.expectedCount ? 'text-emerald-600 dark:text-emerald-300' : 'text-slate-500', iconSurface: 'bg-blue-50 text-blue-600 dark:bg-blue-500/10 dark:text-blue-300' },
   ];
-  const openDueDaySetup = () => onOpenProperties?.(missingDueDay[0]?.id, { propertyIds: missingDueDay.map((property) => property.id), currentIndex: 0 });
+  const openDueDaySetupFor = (propertyId: string) => onOpenProperties?.(propertyId, {
+    propertyIds: missingDueDay.map(property => property.id),
+    currentIndex: Math.max(0, missingDueDay.findIndex(property => property.id === propertyId)),
+  });
+  const openDueDaySetup = () => { if (missingDueDay[0]) openDueDaySetupFor(missingDueDay[0].id); };
 
   const openPaymentReview = (propertyId: string, trigger: HTMLButtonElement) => {
     reviewReturnFocusRef.current = trigger;
@@ -121,7 +159,8 @@ export const RentCollectionPage: React.FC<RentCollectionPageProps> = ({
   }) => {
     const receivable = generatedReceivables.find((candidate) => candidate.id === payload.receivableId);
     if (!receivable) return;
-    const payment = createManualRentPayment({ receivable, ...payload });
+    const payment = createManualPaymentAgainstOutstanding({ receivable, ...payload }, payments);
+    if (!payment) return;
     onUpdate(generatedReceivables, [...payments, payment]);
     setPaymentModal(null);
     restoreReviewTriggerFocus();
@@ -130,6 +169,20 @@ export const RentCollectionPage: React.FC<RentCollectionPageProps> = ({
   const handleDeletePayment = (paymentId: string) => {
     if (typeof window !== 'undefined' && !window.confirm(t('rentCollectionUi.removePaymentConfirm'))) return;
     onUpdate(receivables, payments.filter((payment) => payment.id !== paymentId));
+  };
+  const handleAllocatePayment = (paymentId: string) => {
+    const payment = payments.find(item => item.id === paymentId);
+    const target = generatedReceivables.find(item => item.id === allocationTargets[paymentId]);
+    if (!payment || !target || linkedBankPaymentIds.has(paymentId)) return;
+    const updated = allocateExistingRentPayment(payment, target, payments, generatedReceivables);
+    if (updated) onUpdate(generatedReceivables, payments.map(item => item.id === paymentId ? updated : item));
+  };
+  const handleReassignPayment = (paymentId: string, allocationIndex: number) => {
+    const payment = payments.find(item => item.id === paymentId);
+    const target = generatedReceivables.find(item => item.id === reassignmentTargets[`${paymentId}:${allocationIndex}`]);
+    if (!payment || !target || linkedBankPaymentIds.has(paymentId)) return;
+    const updated = reassignExistingRentAllocation(payment, allocationIndex, target, payments, generatedReceivables);
+    if (updated) onUpdate(generatedReceivables, payments.map(item => item.id === paymentId ? updated : item));
   };
 
   return (
@@ -180,22 +233,77 @@ export const RentCollectionPage: React.FC<RentCollectionPageProps> = ({
             <tbody className="divide-y divide-[var(--app-border)]">
               {periodViews.map((view) => <tr key={view.id}>
                 <td className={`px-4 py-3 font-medium ${appTextStrongClass}`}>{propertyById.get(view.propertyId)?.name ?? view.propertyId}</td>
-                <td className="px-4 py-3">{money(view.expectedAmount, view.currency)}</td>
-                <td className="px-4 py-3">{money(view.allocatedAmount, view.currency)}</td>
-                <td className="px-4 py-3">{money(view.outstandingAmount, view.currency)}</td>
+                <td className={`px-4 py-3 ${appTextStrongClass}`}>{money(view.expectedAmount, view.currency)}</td>
+                <td className={`px-4 py-3 ${appTextStrongClass}`}>{money(view.allocatedAmount, view.currency)}</td>
+                <td className={`px-4 py-3 ${appTextStrongClass}`}>{money(view.outstandingAmount, view.currency)}</td>
                 <td className="px-4 py-3"><span className={`rounded-full px-2.5 py-1 text-xs font-semibold ${statusClasses[view.status]}`}>{t(`rentCollectionUi.status.${view.status.toLowerCase()}`)}</span></td>
+              </tr>)}
+              {activeRentalProperties.filter(property => missingDueDay.some(item => item.id === property.id)).map(property => <tr key={`configure:${property.id}`}>
+                <td className={`px-4 py-3 font-medium ${appTextStrongClass}`}>{property.name}</td>
+                <td colSpan={3} className={`px-4 py-3 text-sm ${appTextStrongClass}`}>{t('rentCollectionUi.dueDayNotConfigured')}</td>
+                <td className="px-4 py-3">{onOpenProperties && <button type="button" onClick={() => openDueDaySetupFor(property.id)} className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold ${appButtonMutedClass}`}>{t('rentCollectionUi.setDueDays')}</button>}</td>
+              </tr>)}
+              {activeRentalProperties.filter(property => !missingDueDay.some(item => item.id === property.id) &&
+                !periodViews.some(view => view.propertyId === property.id)).map(property => <tr key={`no-period:${property.id}`}>
+                <td className={`px-4 py-3 font-medium ${appTextStrongClass}`}>{property.name}</td>
+                <td colSpan={4} className={`px-4 py-3 text-sm ${appTextStrongClass}`}>{t('rentCollectionUi.noRentExpected')}</td>
               </tr>)}
             </tbody>
           </table>
         </div>
+        {unreconciledRentByProperty.size > 0 && <p className={`border-t px-4 py-3 text-sm ${appTextStrongClass} ${appBorderClass}`}>
+          {t('rentCollectionUi.possibleBankRent')}: {[...unreconciledRentByProperty].map(([id, count]) => `${propertyById.get(id)?.name ?? id} (${count})`).join(', ')}.
+          {' '}{t('rentCollectionUi.possibleBankRentHelp')}
+        </p>}
         {periodViews.length === 0 ? <div className={`border-t px-4 py-4 text-center ${appBorderClass}`}><div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-blue-50 text-blue-600 dark:bg-blue-500/10 dark:text-blue-300"><CalendarDays className="h-6 w-6" /></div><p className={`mt-2 text-sm font-semibold ${appTextStrongClass}`}>{t('rentCollectionUi.noReceivables', { period: formatPeriod(selectedPeriod, locale) })}</p><p className={`mt-0.5 text-xs ${appTextMutedClass}`}>{missingDueDay.length > 0 ? t('rentCollectionUi.configureDueDaysHelp') : t('rentCollectionUi.noRentExpected')}</p>{missingDueDay.length > 0 && onOpenProperties ? <button type="button" onClick={openDueDaySetup} className={`mt-2 inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold ${appButtonPrimaryClass}`}><Settings2 className="h-3.5 w-3.5" /> {t('rentCollectionUi.configureLeaseDueDays')}</button> : null}</div> : null}
       </section>
 
       {payments.length > 0 ? (
         <section className={`rounded-3xl border p-4 ${appBorderClass} ${appPanelClass}`}>
           <h2 className={`text-lg font-semibold ${appTextStrongClass}`}>{t('rentCollectionUi.recordedPayments')}</h2>
-          <div className="mt-2 divide-y divide-[var(--app-border)]">
-            {[...payments].sort((a, b) => b.receivedDate.localeCompare(a.receivedDate)).slice(0, 12).map((payment) => <div key={payment.id} className="flex items-center justify-between gap-3 py-2.5"><div><p className={`text-sm font-medium ${appTextStrongClass}`}>{propertyById.get(payment.propertyId)?.name ?? payment.propertyId} · {money(payment.amount, payment.currency)}</p><p className={`text-xs ${appTextMutedClass}`}>{formatDueDate(payment.receivedDate, locale)}{payment.reference ? ` · ${payment.reference}` : ''}</p></div><button type="button" onClick={() => handleDeletePayment(payment.id)} aria-label={t('rentCollectionUi.removePayment')} className={`rounded-xl p-2 text-rose-600 ${appButtonMutedClass}`}><Trash2 className="h-4 w-4" /></button></div>)}
+          <div className="mt-2 max-h-[36rem] overflow-y-auto divide-y divide-[var(--app-border)]">
+    {[...payments].sort((a, b) => b.receivedDate.localeCompare(a.receivedDate)).map((payment) => {
+              const allocated = payment.allocations.reduce((sum, item) => sum + item.amount, 0);
+              const available = Math.max(0, payment.amount - allocated);
+              const periods = payment.allocations.map(item => {
+                const period = (generatedReceivables.find(view => view.id === item.receivableId) ??
+                  receivables.find(view => view.id === item.receivableId))?.period;
+                return `${period ? formatPeriod(period, locale) : t('rentCollectionUi.unknownPeriod')} (${money(item.amount, payment.currency)})`;
+              });
+              const eligible = views.filter(view => view.propertyId === payment.propertyId && view.leaseId === payment.leaseId &&
+                view.currency === payment.currency && view.outstandingAmount > 0.01);
+              return <div key={payment.id} className="flex flex-wrap items-center justify-between gap-3 py-3">
+                <div className="min-w-0"><p className={`text-sm font-semibold ${appTextStrongClass}`}>{propertyById.get(payment.propertyId)?.name ?? payment.propertyId} · {money(payment.amount, payment.currency)}</p>
+                  <p className={`text-sm ${appTextStrongClass}`}>{t(`rentCollectionUi.paymentSource.${payment.source}`)} · {formatDueDate(payment.receivedDate, locale)}{payment.reference ? ` · ${payment.reference}` : ''}</p>
+                  <p className={`text-xs ${appTextStrongClass}`}>{t(available <= 0.01 ? 'rentCollectionUi.allocated' : allocated <= 0.01 ? 'rentCollectionUi.unallocated' : 'rentCollectionUi.partiallyAllocated')}
+                    {periods.length ? ` · ${t('cashAccounts.reconciliationPeriod')}: ${periods.join(', ')}` : ''}
+                    {available > 0.01 ? ` · ${money(available, payment.currency)} ${t('rentCollectionUi.unallocated')}` : ''}</p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">{payment.source !== 'bank_sync' && !linkedBankPaymentIds.has(payment.id) && available > 0.01 && eligible.length > 0 && <>
+                  <select aria-label={t('rentCollectionUi.assignExistingPayment')} className={appInputClass} value={allocationTargets[payment.id] ?? ''} onChange={event => setAllocationTargets(current => ({ ...current, [payment.id]: event.target.value }))}>
+                    <option value="">{t('rentCollectionUi.selectPeriod')}</option>
+                    {eligible.map(view => <option key={view.id} value={view.id}>{formatPeriod(view.period, locale)} · {money(view.outstandingAmount, view.currency)}</option>)}
+                  </select>
+                  <button type="button" disabled={!allocationTargets[payment.id]} onClick={() => handleAllocatePayment(payment.id)} className={`rounded-lg px-3 py-2 text-xs font-semibold disabled:opacity-50 ${appButtonMutedClass}`}>{t('rentCollectionUi.assignExistingPayment')}</button>
+                </>}
+                  {payment.source !== 'bank_sync' && !linkedBankPaymentIds.has(payment.id) && payment.allocations.map((allocation, index) => {
+                    const targets = eligible.filter(view => view.id !== allocation.receivableId);
+                    const key = `${payment.id}:${index}`;
+                    return targets.length > 0 ? <div key={key} className="flex flex-wrap items-center gap-2">
+                      <select aria-label={t('rentCollectionUi.correctPaymentPeriod')} className={appInputClass}
+                        value={reassignmentTargets[key] ?? ''} onChange={event => setReassignmentTargets(current => ({ ...current, [key]: event.target.value }))}>
+                        <option value="">{t('rentCollectionUi.selectPeriod')}</option>
+                        {targets.map(view => <option key={view.id} value={view.id}>{formatPeriod(view.period, locale)} · {money(view.outstandingAmount, view.currency)}</option>)}
+                      </select>
+                      <button type="button" disabled={!reassignmentTargets[key]} onClick={() => handleReassignPayment(payment.id, index)}
+                        className={`rounded-lg px-3 py-2 text-xs font-semibold disabled:opacity-50 ${appButtonMutedClass}`}>{t('rentCollectionUi.correctPaymentPeriod')}</button>
+                    </div> : null;
+                  })}
+                  {linkedBankPaymentIds.has(payment.id) && <span className={`text-xs ${appTextMutedClass}`}>{t('rentCollectionUi.linkedBankPaymentHelp')}</span>}
+                  {payment.source === 'manual' && !linkedBankPaymentIds.has(payment.id) && <button type="button" onClick={() => handleDeletePayment(payment.id)} aria-label={t('rentCollectionUi.removePayment')} className={`rounded-xl p-2 text-rose-600 ${appButtonMutedClass}`}><Trash2 className="h-4 w-4" /></button>}
+                </div>
+              </div>;
+            })}
           </div>
         </section>
       ) : null}

@@ -4,6 +4,7 @@ import {
   BankConnection,
   BankTransaction,
   BankTransactionReconciliation,
+  BankTransactionClassificationRule,
   BankTransactionSyncState,
   CashAccount,
   InvestmentAccount,
@@ -72,6 +73,7 @@ export interface UserPortfolioData {
   bankConnections: BankConnection[];
   bankTransactions?: BankTransaction[];
   bankTransactionReconciliations?: BankTransactionReconciliation[];
+  bankTransactionRules?: BankTransactionClassificationRule[];
   bankTransactionSyncStates?: BankTransactionSyncState[];
   investmentAccounts: InvestmentAccount[];
   opportunities: Opportunity[];
@@ -95,6 +97,7 @@ export interface UserPortfolioHydrationSnapshot {
   storageExists: boolean;
   hasMeaningfulData: boolean;
   canonicalSignature: string;
+  revision: string | null;
 }
 
 export type PortfolioAutosaveDecision =
@@ -169,6 +172,7 @@ export const emptyPortfolioData: UserPortfolioData = {
   bankConnections: [],
   bankTransactions: [],
   bankTransactionReconciliations: [],
+  bankTransactionRules: [],
   bankTransactionSyncStates: [],
   investmentAccounts: [],
   opportunities: [],
@@ -190,6 +194,7 @@ const toPersistedUserPortfolio = (data: UserPortfolioData): UserPortfolioData =>
   bankConnections: data.bankConnections,
   bankTransactions: data.bankTransactions ?? [],
   bankTransactionReconciliations: data.bankTransactionReconciliations ?? [],
+  bankTransactionRules: data.bankTransactionRules ?? [],
   bankTransactionSyncStates: (data.bankTransactionSyncStates ?? []).map((state) => {
     const { cursor: _legacyCursor, ...displayState } = state as BankTransactionSyncState & {
       cursor?: string | null;
@@ -394,15 +399,16 @@ const clearDemoAccountSelectionState = (user: Pick<LocalAccountUser, 'id'>) => {
 
 export const normalizeDemoAccountState = async (
   user: LocalAccountUser,
-  portfolio: UserPortfolioData | null = null
-): Promise<{ normalized: boolean }> => {
+  portfolio: UserPortfolioData | null = null,
+  expectedRevision: string | null = null
+): Promise<{ normalized: boolean; revision?: string | null }> => {
   if (!isDemoLocalAccount(user)) {
     return { normalized: false };
   }
 
   const currentSettings = loadUserSettings(user);
 
-  if (portfolio) await saveUserPortfolio(user.id, portfolio);
+  const revision = portfolio ? await saveUserPortfolio(user.id, portfolio, expectedRevision) : undefined;
   saveUserSettings(user, {
     ...currentSettings,
     userMode: 'basic',
@@ -425,7 +431,7 @@ export const normalizeDemoAccountState = async (
   });
 
   clearDemoAccountSelectionState(user);
-  return { normalized: true };
+  return { normalized: true, revision };
 };
 
 const isPortfolioEmpty = (data: UserPortfolioData): boolean =>
@@ -435,6 +441,7 @@ const isPortfolioEmpty = (data: UserPortfolioData): boolean =>
   data.bankConnections.length === 0 &&
   (data.bankTransactions?.length ?? 0) === 0 &&
   (data.bankTransactionReconciliations?.length ?? 0) === 0 &&
+  (data.bankTransactionRules?.length ?? 0) === 0 &&
   (data.bankTransactionSyncStates?.length ?? 0) === 0 &&
   data.investmentAccounts.length === 0 &&
   data.opportunities.length === 0 &&
@@ -653,7 +660,7 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 
 const hasRecognizedPortfolioShape = (value: unknown): value is Partial<UserPortfolioData> =>
   isRecord(value) &&
-  ['properties', 'mortgages', 'cashAccounts', 'bankConnections', 'bankTransactions', 'bankTransactionReconciliations', 'bankTransactionSyncStates', 'investmentAccounts', 'opportunities', 'rehabProjects', 'reports', 'reportTemplates', 'rentReceivables', 'rentPayments', 'propertyExpenseRules', 'expenseObligations', 'expensePayments'].every(key => value[key] === undefined || (Array.isArray(value[key]) && (value[key] as unknown[]).every(isRecord))) &&
+  ['properties', 'mortgages', 'cashAccounts', 'bankConnections', 'bankTransactions', 'bankTransactionReconciliations', 'bankTransactionRules', 'bankTransactionSyncStates', 'investmentAccounts', 'opportunities', 'rehabProjects', 'reports', 'reportTemplates', 'rentReceivables', 'rentPayments', 'propertyExpenseRules', 'expenseObligations', 'expensePayments'].every(key => value[key] === undefined || (Array.isArray(value[key]) && (value[key] as unknown[]).every(isRecord))) &&
   ['properties', 'mortgages', 'cashAccounts', 'investmentAccounts'].some((key) =>
     Array.isArray(value[key])
   );
@@ -705,6 +712,7 @@ const normalizeLoadedPortfolio = (
         : {}),
     })),
     bankTransactionReconciliations: storedValue.bankTransactionReconciliations ?? [],
+    bankTransactionRules: storedValue.bankTransactionRules ?? [],
     bankTransactionSyncStates: (storedValue.bankTransactionSyncStates ?? []).map((state) => {
       const { cursor: _legacyCursor, ...displayState } = state as BankTransactionSyncState & {
         cursor?: string | null;
@@ -743,7 +751,7 @@ const needsRentTrackingMigration = (storedValue: Partial<UserPortfolioData>): bo
     (property.leases ?? []).some((lease) => lease.active && Number.isInteger(lease.rentDueDay) && !lease.rentTrackingStartDate)
   );
 
-const readUserPortfolioStorage = async (userId: string): Promise<{ portfolio: UserPortfolioData; storageState: UserPortfolioStorageState }> => {
+const readUserPortfolioStorage = async (userId: string): Promise<{ portfolio: UserPortfolioData; storageState: UserPortfolioStorageState; revision: string | null }> => {
   const record = await accountSnapshotTransaction('portfolios', userId);
   let stored: Partial<UserPortfolioData> | null;
   if (record !== undefined) {
@@ -759,7 +767,7 @@ const readUserPortfolioStorage = async (userId: string): Promise<{ portfolio: Us
         accountId: userId,
         indexedDbKey: userId,
       }));
-      return { portfolio, storageState: 'missing' };
+      return { portfolio, storageState: 'missing', revision: null };
     }
     stored = unwrapStoredPortfolio(JSON.parse(raw));
     if (!stored) throw new Error('Corrupt legacy portfolio; recovery required');
@@ -775,7 +783,7 @@ const readUserPortfolioStorage = async (userId: string): Promise<{ portfolio: Us
         snapshotUpdatedAt: migrated?.updatedAt,
         snapshotVersion: migrated?.schemaVersion,
       }));
-      return { portfolio: resolved, storageState: hasMeaningfulPortfolioData(resolved) ? 'meaningful' : 'empty' };
+      return { portfolio: resolved, storageState: hasMeaningfulPortfolioData(resolved) ? 'meaningful' : 'empty', revision: migrated?.updatedAt ?? null };
     }
     // Legacy is retained unchanged; transaction completion confirms migration.
     tracePortfolioPersistence('load:raw', getPortfolioSnapshotTraceMetadata(userId, portfolio, {
@@ -784,11 +792,12 @@ const readUserPortfolioStorage = async (userId: string): Promise<{ portfolio: Us
       snapshotUpdatedAt: migrated?.updatedAt,
       snapshotVersion: migrated?.schemaVersion,
     }));
-    return { portfolio, storageState: hasMeaningfulPortfolioData(portfolio) ? 'meaningful' : 'empty' };
+    return { portfolio, storageState: hasMeaningfulPortfolioData(portfolio) ? 'meaningful' : 'empty', revision: migrated?.updatedAt ?? null };
   }
   const portfolio = normalizeLoadedPortfolio(stored);
+  let revision: string | null = record?.updatedAt ?? null;
   if (needsRentTrackingMigration(stored)) {
-    await accountSnapshotTransaction('portfolios', userId, portfolio);
+    revision = (await accountSnapshotTransaction('portfolios', userId, portfolio, false, revision))?.updatedAt ?? null;
   }
   tracePortfolioPersistence('load:raw', getPortfolioSnapshotTraceMetadata(userId, portfolio, {
     accountId: userId,
@@ -796,7 +805,7 @@ const readUserPortfolioStorage = async (userId: string): Promise<{ portfolio: Us
     snapshotUpdatedAt: record?.updatedAt,
     snapshotVersion: record?.schemaVersion,
   }));
-  return { portfolio, storageState: hasMeaningfulPortfolioData(portfolio) ? 'meaningful' : 'empty' };
+  return { portfolio, storageState: hasMeaningfulPortfolioData(portfolio) ? 'meaningful' : 'empty', revision };
 };
 
 export const loadUserPortfolioHydrationSnapshot = (userId: string): Promise<UserPortfolioHydrationSnapshot> =>
@@ -896,7 +905,7 @@ export const normalizeUserOnboardingState = (
   });
 };
 
-export const saveUserPortfolio = (userId: string, data: UserPortfolioData): Promise<void> => {
+export const saveUserPortfolio = (userId: string, data: UserPortfolioData, expectedRevision?: string | null): Promise<string | null> => {
   // Capture at invocation, before entering the queue; callers may mutate their input later.
   let snapshot: UserPortfolioData;
   let galleryRefs: string[];
@@ -914,10 +923,11 @@ export const saveUserPortfolio = (userId: string, data: UserPortfolioData): Prom
     snapshotVersion: 1,
   }));
   return serializeAccountOperation(userId, async () => {
-    await accountSnapshotTransaction('portfolios', userId, snapshot);
+    const record = await accountSnapshotTransaction('portfolios', userId, snapshot, false, expectedRevision);
     commitGalleryMediaRefs(galleryRefs);
     // Retain removed blobs: legacy/recovery snapshots or another account may still reference them.
     // Failed writes also retain pending blobs so retry never saves dangling references.
+    return record?.updatedAt ?? null;
   });
 };
 
@@ -944,7 +954,7 @@ export const restoreUserRecoverySnapshotIfNeeded = async (
   if (current.storageExists) return { restored: false };
   const snapshot = await loadUserRecoverySnapshot(user);
   if (!snapshot) return { restored: false };
-  await importUserAccountBackup(user, snapshot);
+  await importUserAccountBackup(user, snapshot, current.revision);
   return { restored: true };
 };
 
@@ -968,7 +978,8 @@ export const exportUserAccountBackup = async (
 
 export const importUserAccountBackup = async (
   user: LocalAccountUser,
-  backup: UserAccountBackup
+  backup: UserAccountBackup,
+  expectedRevision: string | null = null
 ) => {
   if (!isBackupUsableForUser(backup, user) || !unwrapStoredPortfolio(backup.portfolio)) {
     throw new Error('Invalid backup file.');
@@ -981,7 +992,7 @@ export const importUserAccountBackup = async (
     snapshotUpdatedAt: backup.exportedAt,
   }));
 
-  await saveUserPortfolio(user.id, normalizeLoadedPortfolio({
+  const revision = await saveUserPortfolio(user.id, normalizeLoadedPortfolio({
     properties: backup.portfolio.properties ?? [],
     mortgages: backup.portfolio.mortgages ?? [],
     cashAccounts: (backup.portfolio.cashAccounts ?? []).map((account) =>
@@ -999,16 +1010,26 @@ export const importUserAccountBackup = async (
           }
         : connection
     ),
+    bankTransactions: backup.portfolio.bankTransactions ?? [],
+    bankTransactionReconciliations: backup.portfolio.bankTransactionReconciliations ?? [],
+    bankTransactionRules: backup.portfolio.bankTransactionRules ?? [],
+    bankTransactionSyncStates: backup.portfolio.bankTransactionSyncStates ?? [],
     investmentAccounts: backup.portfolio.investmentAccounts ?? [],
     opportunities: backup.portfolio.opportunities ?? [],
     rehabProjects: backup.portfolio.rehabProjects ?? [],
     reports: backup.portfolio.reports ?? [],
     reportTemplates: backup.portfolio.reportTemplates ?? defaultReportTemplates,
     reportBranding: backup.portfolio.reportBranding ?? defaultReportBranding,
-  }));
+    rentReceivables: backup.portfolio.rentReceivables ?? [],
+    rentPayments: backup.portfolio.rentPayments ?? [],
+    propertyExpenseRules: backup.portfolio.propertyExpenseRules ?? [],
+    expenseObligations: backup.portfolio.expenseObligations ?? [],
+    expensePayments: backup.portfolio.expensePayments ?? [],
+  }), expectedRevision);
 
   window.localStorage.setItem(makeUserSettingsStorageKey(user.id), JSON.stringify(mergeUserSettings(user, backup.settings)));
   await loadUserPortfolio(user.id); // Confirm normalization and readback before caller reloads.
+  return revision;
 
 };
 
@@ -1030,7 +1051,8 @@ export const recoverLegacyPortfolioForUser = async (
     return { recovered: false };
   }
 
-  const currentData = await loadUserPortfolio(user.id);
+  const current = await loadUserPortfolioHydrationSnapshot(user.id);
+  const currentData = current.portfolio;
 
   if (!isPortfolioEmpty(currentData)) {
     return { recovered: false };
@@ -1071,7 +1093,7 @@ export const recoverLegacyPortfolioForUser = async (
     propertyExpenseRules: [],
     expenseObligations: [],
     expensePayments: [],
-  });
+  }, current.revision);
 
   saveUserSettings(user, legacySettings ?? undefined);
 
@@ -1083,7 +1105,8 @@ export const recoverLegacyPortfolioForUser = async (
 export const seedLegacyPortfolioForUserIfEmpty = async (
   user: LocalAccountUser
 ): Promise<{ seeded: boolean }> => {
-  const currentData = await loadUserPortfolio(user.id);
+  const current = await loadUserPortfolioHydrationSnapshot(user.id);
+  const currentData = current.portfolio;
 
   if (!isPortfolioEmpty(currentData)) {
     return { seeded: false };
@@ -1105,7 +1128,7 @@ export const seedLegacyPortfolioForUserIfEmpty = async (
     propertyExpenseRules: [],
     expenseObligations: [],
     expensePayments: [],
-  });
+  }, current.revision);
 
   const currentSettings = loadUserSettings(user);
   saveUserSettings(user, currentSettings);
@@ -1121,28 +1144,30 @@ export const seedDemoPortfolioForUser = async (
     return { seeded: false };
   }
 
-  const currentData = await loadUserPortfolio(user.id);
+  const current = await loadUserPortfolioHydrationSnapshot(user.id);
+  const currentData = current.portfolio;
 
   if (!overwrite && !isPortfolioEmpty(currentData)) {
     return { seeded: false };
   }
 
-  await normalizeDemoAccountState(user, emptyPortfolioData);
+  await normalizeDemoAccountState(user, emptyPortfolioData, current.revision);
 
   return { seeded: true };
 };
 
 export const resetDemoAccountData = async (
   user: LocalAccountUser,
-  seedPortfolio: UserPortfolioData
-): Promise<{ reset: boolean }> => {
+  seedPortfolio: UserPortfolioData,
+  expectedRevision: string | null = null
+): Promise<{ reset: boolean; revision?: string | null }> => {
   if (!isDemoLocalAccount(user)) {
     return { reset: false };
   }
 
-  await normalizeDemoAccountState(user, seedPortfolio);
+  const result = await normalizeDemoAccountState(user, seedPortfolio, expectedRevision);
 
-  return { reset: true };
+  return { reset: true, revision: result.revision };
 };
 
 export const ensureDemoLocalAccount = async (): Promise<{ user: LocalAccountUser }> => {

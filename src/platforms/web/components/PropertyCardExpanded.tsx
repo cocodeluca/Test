@@ -71,7 +71,6 @@ import {
   appTextMutedClass,
   appTextSoftClass,
   appTextStrongClass,
-  chartDotRingClass,
   chartTooltipSurfaceClass,
 } from '../styles/dashboardTheme';
 
@@ -103,6 +102,36 @@ export type PropertyTab =
   | 'taxes'
   | 'notes'
   | 'gallery';
+
+export type AnnualWealthPartKey = 'cashflow' | 'principal' | 'appreciation';
+
+export const mapAnnualWealthCreationParts = (
+  labels: Record<AnnualWealthPartKey, string>,
+  amounts: Record<AnnualWealthPartKey, number>
+) => ([
+  { key: 'cashflow' as const, label: labels.cashflow, amount: amounts.cashflow, color: amounts.cashflow < 0 ? '#dc2626' : '#15803D' },
+  { key: 'principal' as const, label: labels.principal, amount: amounts.principal, color: amounts.principal < 0 ? '#dc2626' : '#397bd8' },
+  { key: 'appreciation' as const, label: labels.appreciation, amount: amounts.appreciation, color: amounts.appreciation < 0 ? '#dc2626' : '#aab3c1' },
+]);
+
+export const getCashflowBreakdownKind = (
+  label: string,
+  incomeLabel: string,
+  netCashflowLabel: string
+): 'income' | 'outflow' | 'net' =>
+  label === incomeLabel ? 'income' : label === netCashflowLabel ? 'net' : 'outflow';
+
+export const getCashflowBreakdownDisplayValue = (
+  formattedAmount: string,
+  kind: 'income' | 'outflow' | 'net',
+  amount?: number
+): string => {
+  if (kind === 'net' && amount !== undefined && amount >= 0) {
+    return formattedAmount.replace(/^[\u2212-]\s*/, '');
+  }
+  if (kind !== 'outflow') return formattedAmount;
+  return `\u2212${formattedAmount.replace(/^[\u2212-]\s*/, '')}`;
+};
 
 interface PropertyMetadataItem {
   key: string;
@@ -331,7 +360,7 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
   const valueClass = `mt-0.5 text-[0.96rem] font-semibold tracking-[-0.03em] ${appTextStrongClass}`;
   const sectionEditButtonClass = `inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg ${appButtonMutedClass} ${appTextMutedClass} shadow-none hover:border-slate-300/60 hover:text-slate-700 dark:hover:border-cyan-400/18 dark:hover:text-cyan-300`;
   const cardPaddingClass = 'p-3.5 sm:p-4';
-  const successValueClass = 'text-emerald-700 dark:text-emerald-300';
+  const successValueClass = 'text-[#15803D] dark:text-emerald-300 finance-positive-value';
   const warningValueClass = 'text-amber-700 dark:text-amber-300';
   const infoValueClass = 'text-teal-700 dark:text-teal-300';
   const accentValueClass = 'text-cyan-700 dark:text-cyan-300';
@@ -823,10 +852,13 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
     },
   ];
 
+  const projectedAnnualAppreciationAmount =
+    safeProperty.currentEstimatedValue *
+    ((safeProperty.expectedAnnualAppreciationPct ?? safeProperty.expectedPropertyAppreciationPct ?? 0) / 100);
   const annualValueCreation =
     (details.annualPrincipalAmortized ?? 0) +
     details.annualNetCashflow +
-    details.appreciationAmount;
+    projectedAnnualAppreciationAmount;
   const totalOperatingAndInsurance =
     details.monthlyOperatingExpenses + details.monthlyInsuranceExpenses;
   const financeKpis: Array<{
@@ -865,6 +897,7 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
   const breakdownCards = [
     {
       label: t('properties.labels.monthlyRent'),
+      amount: details.monthlyRent,
       value: formatOperatingAmount(details.monthlyRent),
       percentage:
         details.monthlyRent > 0 ? formatPercentage(100, 1) : formatPercentage(0, 1),
@@ -880,6 +913,7 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
     },
     {
       label: t('properties.form.monthlyOperatingExpenses'),
+      amount: details.monthlyOperatingExpenses,
       value: formatOperatingAmount(details.monthlyOperatingExpenses),
       percentage:
         details.monthlyRent > 0
@@ -897,6 +931,7 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
     },
     {
       label: t('properties.form.monthlyInsuranceCost'),
+      amount: details.monthlyInsuranceExpenses,
       value: formatOperatingAmount(details.monthlyInsuranceExpenses),
       percentage:
         details.monthlyRent > 0
@@ -914,6 +949,7 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
     },
     {
       label: t('mortgages.card.monthlyPayment'),
+      amount: details.monthlyMortgagePayment,
       value: formatOperatingAmount(details.monthlyMortgagePayment),
       percentage:
         details.monthlyRent > 0
@@ -931,6 +967,7 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
     },
     {
       label: t('properties.form.netMonthlyCashflow'),
+      amount: details.netMonthlyCashflow,
       value: formatOperatingAmount(details.netMonthlyCashflow),
       percentage:
         details.monthlyRent > 0
@@ -947,43 +984,6 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
       emphasis: 'major' as const,
     },
   ];
-  const snapshotRows = [
-    {
-      label: isSpanish ? 'Monthly Income' : 'Monthly Income',
-      value: formatOperatingAmount(details.monthlyRent),
-      valueClass: successValueClass,
-    },
-    {
-      label: isSpanish ? 'Operating + Insurance' : 'Operating + Insurance',
-      value: formatOperatingAmount(totalOperatingAndInsurance),
-      valueClass: appTextStrongClass,
-    },
-    {
-      label: isSpanish ? 'Mortgage Payment' : 'Mortgage Payment',
-      value: formatOperatingAmount(details.monthlyMortgagePayment),
-      valueClass: appTextStrongClass,
-    },
-    {
-      label: 'Cashflow after taxes',
-      value:
-        taxRuntime.generic.estimatedTax > 0
-          ? formatOperatingAmount(details.netMonthlyCashflow - taxRuntime.generic.estimatedTax / 12)
-          : '—',
-      valueClass:
-        taxRuntime.generic.estimatedTax > 0
-          ? details.netMonthlyCashflow - taxRuntime.generic.estimatedTax / 12 >= 0
-            ? successValueClass
-            : dangerValueClass
-          : appTextMutedClass,
-      helperText:
-        taxRuntime.generic.estimatedTax > 0
-          ? `Estimated tax: ${formatOperatingAmount(taxRuntime.generic.estimatedTax / 12)}`
-          : 'Set tax assumptions',
-      helperTextClass: taxRuntime.generic.estimatedTax > 0 ? appTextSoftClass : appTextMutedClass,
-      emphasize: true,
-    },
-  ];
-  const cashflowAfterTaxesRow = snapshotRows[snapshotRows.length - 1];
   const investmentSummaryRows = [
     {
       label: t('properties.form.purchasePrice'),
@@ -1037,26 +1037,24 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
       valueClass: accentValueClass,
     },
     {
-      label: t('properties.labels.appreciation'),
+      label: t('properties.labels.historicalAppreciation'),
       value: formatPercentage(details.appreciationPercentage),
       icon: ArrowDownUp,
       valueClass: appTextStrongClass,
     },
   ];
-  const propertyEngineRows = [
+  const annualWealthParts = mapAnnualWealthCreationParts(
     {
-      label: t('dashboard.annualPrincipalPaydown'),
-      value: formatMortgageOperatingAmount(details.annualPrincipalAmortized),
+      cashflow: t('dashboard.annualCashflowMetric'),
+      principal: t('dashboard.annualPrincipalPaydown'),
+      appreciation: t('dashboard.projectedAppreciation'),
     },
     {
-      label: t('dashboard.projectedAppreciation'),
-      value: formatValuationAmount(details.appreciationAmount),
-    },
-    {
-      label: t('dashboard.annualCashflowMetric'),
-      value: formatOperatingAmount(details.annualNetCashflow),
-    },
-  ];
+      cashflow: details.annualNetCashflow,
+      principal: details.annualPrincipalAmortized ?? 0,
+      appreciation: projectedAnnualAppreciationAmount,
+    }
+  );
   const operatingExpenseRows = [
     {
       label: t('properties.form.propertyManagement'),
@@ -1268,15 +1266,15 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
       case 'spain':
       case 'espana':
       case 'españa':
-        return '🇪🇸';
+        return 'ðŸ‡ªðŸ‡¸';
       case 'portugal':
-        return '🇵🇹';
+        return 'ðŸ‡µðŸ‡¹';
       case 'argentina':
-        return '🇦🇷';
+        return 'ðŸ‡¦ðŸ‡·';
       case 'united states':
       case 'usa':
       case 'us':
-        return '🇺🇸';
+        return 'ðŸ‡ºðŸ‡¸';
       default:
         return null;
     }
@@ -1962,8 +1960,8 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
     }
 
     return (
-      <div className="grid h-[300px] gap-2 sm:h-[330px] sm:grid-cols-[minmax(0,1fr)_76px] 2xl:h-[370px]">
-        <div className="relative h-full min-h-0 overflow-hidden rounded-[18px] bg-[var(--app-panel-inset)]">
+      <div className="property-summary-gallery-frame">
+        <div className="relative min-h-0 flex-1 overflow-hidden rounded-[18px] bg-[var(--app-panel-inset)]">
           <button type="button" onClick={() => setIsLightboxOpen(true)} onTouchStart={handleGalleryTouchStart} onTouchEnd={handleGalleryTouchEnd} className="group block h-full w-full" aria-label={t('properties.labels.viewAllPhotos')}>
             <img src={currentGalleryImage} alt={`${property.name} ${selectedImageIndex + 1}`} className="h-full w-full object-cover object-center transition duration-300 group-hover:scale-[1.01]" />
           </button>
@@ -1973,9 +1971,9 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
             <button type="button" onClick={goToNextImage} className="absolute bottom-3 right-3 inline-flex h-8 w-8 items-center justify-center rounded-full bg-slate-950/70 text-white transition hover:bg-slate-950" aria-label={t('properties.labels.viewAllPhotos')}><ChevronRight className="h-4 w-4" /></button>
           </> : null}
         </div>
-        {galleryImages.length > 1 ? <div className="flex h-full min-h-0 gap-1.5 overflow-x-auto pb-1 sm:flex-col sm:overflow-hidden sm:pb-0">
-          {galleryImages.slice(0, 4).map((imageUrl, index) => <button key={`${imageUrl}-${index}`} type="button" onClick={() => setSelectedImageIndex(index)} className={`shrink-0 overflow-hidden rounded-[10px] border p-0.5 transition sm:min-h-0 sm:flex-1 ${index === selectedImageIndex ? 'border-[var(--app-nav-active-fg)]' : `${appBorderClass} opacity-75 hover:opacity-100`}`}><img src={galleryThumbnailImages[index] ?? imageUrl} alt={`${property.name} thumbnail ${index + 1}`} className="h-12 w-16 rounded-[7px] object-cover sm:h-full sm:w-full" /></button>)}
-          {galleryImages.length > 4 ? <button type="button" onClick={() => setActiveTab('gallery')} className={`flex min-h-12 items-center justify-center rounded-[10px] border border-dashed px-2 text-[11px] font-semibold sm:min-h-0 sm:flex-1 ${appBorderClass} ${appTextMutedClass}`}>+{galleryImages.length - 4}</button> : null}
+        {galleryImages.length > 1 ? <div className="flex h-[60px] shrink-0 gap-1.5 overflow-hidden sm:gap-2">
+          {galleryImages.slice(0, 5).map((imageUrl, index) => <button key={`${imageUrl}-${index}`} type="button" onClick={() => setSelectedImageIndex(index)} className={`h-[56px] min-w-0 flex-1 basis-0 overflow-hidden rounded-[10px] border p-0.5 transition sm:h-[62px] ${index === selectedImageIndex ? 'border-blue-600 ring-1 ring-blue-600' : `${appBorderClass} opacity-75 hover:opacity-100`}`}><img src={galleryThumbnailImages[index] ?? imageUrl} alt={`${property.name} thumbnail ${index + 1}`} className="h-full w-full rounded-[7px] object-cover" /></button>)}
+          {galleryImages.length > 5 ? <button type="button" onClick={() => setActiveTab('gallery')} className={`flex h-[56px] w-10 shrink-0 items-center justify-center rounded-[10px] border border-dashed text-[10px] font-semibold sm:h-[62px] ${appBorderClass} ${appTextMutedClass}`}>+{galleryImages.length - 5}</button> : null}
         </div> : null}
       </div>
     );
@@ -2262,10 +2260,6 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
                 {t('propertiesUi.report')}
               </button>
             ) : null}
-            <button type="button" onClick={() => onEdit(property, null)} className={`rounded-full p-1.5 ${appButtonMutedClass} ${appTextMutedClass} hover:border-cyan-400/20 hover:text-cyan-700 dark:hover:text-cyan-300`} title={t('common.edit')}>
-              <Edit className="h-4 w-4" />
-              <span className="sr-only">{t('common.edit')}</span>
-            </button>
             <button type="button" onClick={() => onDelete(property.id)} className={`rounded-full p-1.5 ${appButtonMutedClass} text-rose-500 hover:border-rose-400/20 hover:text-rose-600 dark:text-rose-300 dark:hover:text-rose-200`} title={t('common.delete')}>
               <Trash2 className="h-4 w-4" />
             </button>
@@ -2273,43 +2267,72 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
         </div>
       </div>
       {activeTab === 'overview' ? (
-        <div data-tutorial-id="property-summary-overview" className="space-y-3 px-4 py-3 sm:px-5 sm:py-3.5">
-          <section className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,0.9fr)_minmax(500px,1.1fr)] xl:items-start">
-            <div className="min-w-0 pt-1 sm:pt-1.5 xl:pt-2">
-              <h2 className={`text-[1.9rem] font-semibold tracking-[-0.05em] ${appTextStrongClass} sm:text-[2.2rem]`}>{property.name}</h2>
-              <p className={`mt-2 inline-flex items-center gap-1.5 text-[13px] font-medium ${appTextStrongClass}`}><MapPin className="h-3.5 w-3.5 text-[var(--app-nav-active-fg)]" />{[property.city, localizedCountry].filter(Boolean).join(', ')}</p>
-              {property.address ? <p className={`mt-0.5 text-[13px] ${appTextMutedClass}`}>{property.address}</p> : null}
-              <div className="mt-3.5 flex flex-wrap gap-2">
-                <span className={`rounded-full px-2.5 py-1 text-[11px] font-medium ${getOccupancyBadgeClasses(property.occupancyStatus)}`}>{occupancyLabel}</span>
-                {localizedPropertyType ? <span className={`rounded-full border border-[var(--app-border)] bg-[var(--app-panel-inset)] px-2.5 py-1 text-[11px] font-medium ${appTextMutedClass}`}>{localizedPropertyType}</span> : null}
-                {property.renovatedYear ? <span className={`rounded-full border border-[var(--app-border)] bg-[var(--app-panel-inset)] px-2.5 py-1 text-[11px] font-medium ${appTextMutedClass}`}>{t('properties.labels.renovatedYear')} {property.renovatedYear}</span> : null}
+        <div data-tutorial-id="property-summary-overview" className="property-summary-layout space-y-3 px-4 py-3 sm:px-5 sm:py-3.5">
+          <header className="property-summary-heading flex flex-wrap items-end justify-between gap-3 px-1 pt-1">
+            <div className="min-w-0"><h2 className={`text-[1.9rem] font-semibold tracking-[-0.05em] ${appTextStrongClass} sm:text-[2.2rem]`}>{property.name}</h2>
+              <p className={`mt-1.5 inline-flex items-center gap-1.5 text-[13px] font-medium ${appTextStrongClass}`}><MapPin className="h-3.5 w-3.5 text-[var(--app-nav-active-fg)]" />{[property.city, localizedCountry].filter(Boolean).join(', ')}</p>
+              {property.address ? <span className={`ml-2 text-[13px] ${appTextMutedClass}`}>{property.address}</span> : null}</div>
+            <span className={`rounded-full px-3 py-1 text-[11px] font-medium ${getOccupancyBadgeClasses(property.occupancyStatus)}`}>{occupancyLabel}</span>
+          </header>
+
+          <section className="property-summary-hero grid grid-cols-1 items-start gap-4">
+            <div className={`property-summary-gallery-card ${nestedPanelClass} min-w-0 overflow-hidden p-2`}>{renderSummaryPreview()}</div>
+            <div className={`property-summary-financials ${nestedPanelClass} min-w-0 p-4 sm:p-5`}>
+              <div className="mb-3 flex justify-end gap-1.5">
+                <button type="button" onClick={() => onEdit(property, 'property-details')} className={`${sectionEditButtonClass} h-8 w-auto gap-1.5 px-2 text-slate-700`} title={t('properties.labels.propertyDetails')} aria-label={t('properties.labels.propertyDetails')}><Edit className="h-3.5 w-3.5" strokeWidth={2.2} /><span className="text-[10px] font-semibold">{isSpanish ? 'Detalles' : 'Details'}</span></button>
+                <button type="button" onClick={() => onEdit(property, 'purchase-details')} className={`${sectionEditButtonClass} h-8 w-auto gap-1.5 px-2 text-slate-700`} title={t('propertiesUi.purchaseAndValuation')} aria-label={t('propertiesUi.purchaseAndValuation')}><Edit className="h-3.5 w-3.5" strokeWidth={2.2} /><span className="text-[10px] font-semibold">{isSpanish ? 'Compra' : 'Purchase'}</span></button>
+              </div>
+              <div className="property-summary-kpis grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+                {[...heroMetrics,
+                  { label: 'Property equity', value: formatOperatingAmount(details.equity), tone: appTextStrongClass },
+                  { label: 'ROCE', value: formatPercentage(details.roce), tone: details.roce >= 0 ? successValueClass : dangerValueClass },
+                ].map((metric, index) => {
+                  const Icon = [Home, Coins, TrendingUp, Landmark, Wallet2, Percent][index];
+                  const subtext = index === 3 && mortgageLtv !== null ? `${formatPercentage(mortgageLtv, 1)} LTV` : undefined;
+                  const metricTone = metric.tone === successValueClass ? 'text-[#15803D] dark:text-emerald-300' : metric.tone;
+                  return <div key={metric.label} className="min-w-0 rounded-[14px] border border-slate-200 bg-white px-3 py-3 shadow-[0_5px_14px_-12px_rgba(15,23,42,0.22)] sm:px-3.5">
+                    <div className="flex items-center gap-2"><Icon className="h-4 w-4 shrink-0 text-slate-700"/><p className="truncate text-[11px] font-semibold text-slate-700">{metric.label}</p></div>
+                    <p className={`mt-2 truncate text-[1.7rem] font-bold tracking-[-0.045em] ${metricTone}`}>{metric.value}</p>{subtext ? <p className="text-[10px] text-slate-700">{subtext}</p> : null}
+                  </div>;
+                })}
+              </div>
+              <div className="mt-3 grid grid-cols-2 gap-x-5 gap-y-0.5 border-t border-[var(--app-border)] pt-3 sm:grid-cols-3 xl:grid-cols-2 2xl:grid-cols-3">
+                {[{label:t('properties.labels.purchaseDate'),value:property.purchaseDate ? formatLanguageDate(property.purchaseDate) : t('common.notSpecified')},valuationIncreasePercent !== null ? {label:isSpanish ? 'Cambio de valor' : 'Value change',value:`${valuationIncreasePercent >= 0 ? '+' : ''}${formatPercentage(valuationIncreasePercent,1)}`} : null,...propertyDetailItems,...purchaseDetailItems.slice(0,2)].filter((fact): fact is {label:string;value:string} => fact !== null).map(fact=><div key={fact.label} className="flex min-w-0 items-baseline justify-between gap-2 py-1.5"><span className={`truncate text-[11px] text-slate-700 ${appTextMutedClass}`}>{fact.label}</span><span className={`truncate text-right text-[11px] font-semibold ${appTextStrongClass}`}>{fact.value}</span></div>)}
               </div>
             </div>
-            <div className="min-w-0">{renderSummaryPreview()}</div>
           </section>
 
-          <section className={`${nestedPanelClass} overflow-hidden`}>
-            <div className="grid grid-cols-1 divide-y divide-[var(--app-border)] sm:grid-cols-2 sm:divide-x sm:divide-y-0 xl:grid-cols-4">
-              {heroMetrics.slice(0, 4).map((metric, index) => {
-                const Icon = index === 0 ? Home : index === 1 ? TrendingUp : index === 2 ? Wallet2 : Landmark;
-                const subtext = index === 3 && mortgageLtv !== null ? `${formatPercentage(mortgageLtv, 1)} LTV` : undefined;
-                return <div key={metric.label} className="flex min-w-0 items-center gap-3.5 px-4 py-4 sm:px-5">
-                  <div className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full ${index === 1 || (index === 2 && details.netMonthlyCashflow >= 0) ? 'bg-emerald-500/10 text-emerald-600' : index === 3 ? 'bg-amber-500/10 text-amber-600' : 'bg-blue-500/10 text-blue-700'}`}><Icon className="h-5 w-5" /></div>
-                  <div className="min-w-0"><p className={`text-[1.38rem] font-semibold tracking-[-0.04em] ${metric.tone}`}>{metric.value}</p><p className={`mt-0.5 text-[12px] font-medium ${appTextMutedClass}`}>{metric.label}</p>{subtext ? <p className={`text-[11px] ${appTextMutedClass}`}>{subtext}</p> : null}</div>
-                </div>;
-              })}
+          <section className="property-summary-primary grid grid-cols-1 items-start gap-3">
+            <div className={`${nestedPanelClass} ${cardPaddingClass}`}>
+              <h3 className={`text-base font-semibold tracking-[-0.025em] ${appTextStrongClass}`}>{isSpanish ? 'Rendimiento del alquiler' : 'Rental Performance'}</h3>
+              <RentHistory property={property} receivables={rentReceivables} payments={rentPayments} />
+            </div>
+            <div className={`${nestedPanelClass} ${cardPaddingClass}`}>
+              <h3 className={`text-base font-semibold tracking-[-0.025em] ${appTextStrongClass}`}>{isSpanish ? 'Resumen de inversion' : 'Investment Overview'}</h3>
+              <p className={`mt-1 text-[11px] ${appTextMutedClass}`}>{isSpanish ? 'Capital, costes y rentabilidad' : 'Capital, costs and returns'}</p>
+              <div className="mt-3 divide-y divide-[var(--app-border)]">
+                {investmentSummaryRows.map((row) => <div key={row.label} className={`flex items-center justify-between gap-3 py-2 text-[12px] ${row.emphasize ? 'rounded-lg bg-emerald-50 px-2.5 text-emerald-900' : ''}`}><span className={row.emphasize ? 'font-semibold' : appTextMutedClass}>{row.label}</span><span className={`font-semibold ${row.valueClass}`}>{row.value}</span></div>)}
+              </div>
             </div>
           </section>
 
-          <section className="grid grid-cols-1 gap-3 xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1.1fr)]">
-            <div className={`${nestedPanelClass} ${cardPaddingClass}`}><div className="flex items-center justify-between gap-3"><h3 className={sectionTitleClass}>{t('propertiesUi.leaseAndTenancy')}</h3><button type="button" onClick={() => onEdit(property, 'lease-tenancy')} className={sectionEditButtonClass} title={t('common.edit')}><Edit className="h-3.5 w-3.5" /><span className="sr-only">{t('common.edit')}</span></button></div><div className="mt-2">{renderInfoGrid(leaseSummaryItems)}</div><RentHistory property={property} receivables={rentReceivables} payments={rentPayments} /><ExpenseHistory property={property} rules={propertyExpenseRules} obligations={expenseObligations} payments={expensePayments} /></div>
-            <div className={`${nestedPanelClass} ${cardPaddingClass}`}><div className="flex items-center justify-between gap-3"><h3 className={sectionTitleClass}>{t('properties.labels.propertyDetails')}</h3><button type="button" onClick={() => onEdit(property, 'property-details')} className={sectionEditButtonClass} title={t('common.edit')}><Edit className="h-3.5 w-3.5" /><span className="sr-only">{t('common.edit')}</span></button></div><div className="mt-3 flex flex-wrap gap-1.5">{propertyMetadataItems.concat(property.floor != null ? [{ key: 'floor', icon: Expand, value: `${property.floor} ${t('properties.form.floor')}` }] : [], property.hasElevator ? [{ key: 'elevator', icon: Expand, value: t('properties.form.hasElevator') }] : []).slice(0, 5).map((item) => <span key={item.key} className={`inline-flex items-center gap-1 rounded-lg bg-[var(--app-panel-inset)] px-2 py-1 text-[11px] ${appTextMutedClass}`}><item.icon className="h-3.5 w-3.5" />{item.value}</span>)}</div><div className="mt-2">{renderInfoGrid(propertyDetailItems.filter((item) => !item.label.includes('/')))}</div></div>
-            <div className={`${nestedPanelClass} ${cardPaddingClass}`}><div className="flex items-center justify-between gap-3"><h3 className={sectionTitleClass}>{t('propertiesUi.purchaseAndValuation')}</h3><button type="button" onClick={() => onEdit(property, 'purchase-details')} className={sectionEditButtonClass} title={t('common.edit')}><Edit className="h-3.5 w-3.5" /><span className="sr-only">{t('common.edit')}</span></button></div><div className="mt-3 grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2"><div><p className={labelClass}>{t('properties.form.purchasePrice')}</p><p className={valueClass}>{formatValuationAmount(property.purchasePrice, purchasePriceCurrency)}</p>{property.purchaseDate ? <p className={`mt-0.5 text-[11px] ${appTextMutedClass}`}>{formatLanguageDate(property.purchaseDate)}</p> : null}</div><TrendingUp className={`h-4 w-4 ${appTextMutedClass}`} /><div><p className={labelClass}>{t('properties.labels.estimatedValue')}</p><p className={valueClass}>{formatValuationAmount(property.currentEstimatedValue, currentEstimatedValueCurrency)}</p></div></div>{valuationIncrease !== null && valuationIncreasePercent !== null ? <div className="mt-3 flex items-center justify-between rounded-xl bg-emerald-500/8 px-3 py-2"><div><p className={`text-[12px] font-semibold ${successValueClass}`}>{valuationIncrease >= 0 ? '+' : ''}{formatValuationAmount(valuationIncrease, currentEstimatedValueCurrency)}</p><p className={`text-[11px] ${appTextMutedClass}`}>{t('properties.labels.estimatedValue')}</p></div><p className={`text-sm font-semibold ${valuationIncrease >= 0 ? successValueClass : dangerValueClass}`}>{valuationIncrease >= 0 ? '+' : ''}{formatPercentage(valuationIncreasePercent, 1)}</p></div> : null}<div className="mt-2">{renderInfoGrid(purchaseDetailItems)}</div></div>
-          </section>
-
-          <section className="grid grid-cols-1 gap-3 xl:grid-cols-2">
-            <div className={`${nestedPanelClass} ${cardPaddingClass}`}><div className="flex items-center justify-between gap-3"><h3 className={sectionTitleClass}>{t('properties.tabs.mortgage')}</h3>{mortgage || property.hasMortgage ? <button type="button" onClick={() => setActiveTab('mortgage')} className={`text-[11px] font-medium text-[var(--app-nav-active-fg)]`}>{t('propertiesUi.viewAll')} <ChevronRight className="inline h-3.5 w-3.5" /></button> : null}</div>{mortgage || property.hasMortgage ? <><div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,0.92fr)_minmax(0,1.08fr)]"><div><p className={`text-[13px] font-semibold ${appTextStrongClass}`}>{mortgageLenderLabel}</p><p className={`mt-2 text-[11px] ${appTextMutedClass}`}>{t('mortgages.card.currentBalance')}</p><p className={`text-[1.3rem] font-semibold tracking-[-0.04em] ${appTextStrongClass}`}>{formatMortgageBalanceAmount(details.currentMortgageBalance)}</p>{mortgageLtv !== null ? <><p className={`mt-1 text-[11px] ${appTextMutedClass}`}>{formatPercentage(mortgageLtv, 1)} LTV</p><div className="mt-1.5 h-2 overflow-hidden rounded-full bg-slate-200/70"><div className="h-full rounded-full bg-blue-600" style={{ width: `${Math.min(mortgageLtv, 100)}%` }} /></div></> : null}</div><div className="divide-y divide-[var(--app-border)]">{[{ label: t('mortgages.card.monthlyPayment'), value: formatMortgageOperatingAmount(details.monthlyMortgagePayment) }, { label: t('properties.mortgageImpact.interestRate'), value: mortgageRateValue !== null ? `${formatPercentage(mortgageRateValue, 2)} ${mortgageRateTypeLabel}` : t('common.notSpecified') }, { label: t('properties.mortgageImpact.remainingTerm'), value: mortgageRemainingTermLabel }].map((row) => <div key={row.label} className="flex items-center justify-between gap-3 py-1.5 text-[12px]"><span className={appTextMutedClass}>{row.label}</span><span className={`text-right font-semibold ${appTextStrongClass}`}>{row.value}</span></div>)}</div></div>{details.unverifiedMortgageBalance > 0 ? <p className="mt-3 rounded-lg bg-amber-50 px-2.5 py-2 text-[11px] leading-4 text-amber-800 dark:bg-amber-500/10 dark:text-amber-200">{isSpanish ? `Saldo hipotecario pendiente no verificable: ${formatMortgageBalanceAmount(details.unverifiedMortgageBalance)}. Excluido de deuda activa, LTV y equity.` : `Unverified outstanding mortgage balance: ${formatMortgageBalanceAmount(details.unverifiedMortgageBalance)}. Excluded from active debt, LTV, and equity.`}</p> : null}</> : <p className={`mt-3 text-[13px] ${appTextMutedClass}`}>{mortgageEmptyTitle}</p>}</div>
-            <div className={`${nestedPanelClass} ${cardPaddingClass}`}><div className="flex items-center justify-between gap-3"><h3 className={sectionTitleClass}>{t('nav.documents')}</h3><button type="button" onClick={() => setActiveTab('documents')} className={`text-[11px] font-medium text-[var(--app-nav-active-fg)]`}>{t('propertiesUi.viewAll')} <ChevronRight className="inline h-3.5 w-3.5" /></button></div>{uploadedDocuments.length > 0 ? <div className="mt-2 divide-y divide-[var(--app-border)]">{uploadedDocuments.slice(0, 3).map((document) => <button key={document.id} type="button" onClick={() => setActiveTab('documents')} className="flex w-full items-center gap-3 py-2 text-left"><FileText className="h-4 w-4 shrink-0 text-blue-600" /><span className="min-w-0 flex-1 truncate text-[12px] font-medium text-[var(--app-text-strong)]">{document.name}</span><span className={`shrink-0 text-[11px] ${appTextMutedClass}`}>{document.uploadedAt ? formatLanguageDate(document.uploadedAt) : document.typeLabel}</span></button>)}</div> : <p className={`mt-3 text-[13px] ${appTextMutedClass}`}>{t('propertiesUi.noDocumentsUploaded')}</p>}</div>
+          <section className="property-summary-secondary grid grid-cols-1 items-start gap-3 md:grid-cols-2 2xl:grid-cols-4">
+            <div className={`${nestedPanelClass} ${cardPaddingClass}`}>
+              <div className="flex items-center justify-between gap-2"><h3 className={`text-sm font-semibold ${appTextStrongClass}`}>{t('properties.tabs.mortgage')}</h3><button type="button" onClick={() => setActiveTab('mortgage')} className="text-[11px] font-medium text-[var(--app-nav-active-fg)]">{t('propertiesUi.viewAll')} <ChevronRight className="inline h-3.5 w-3.5" /></button></div>
+              {mortgage || property.hasMortgage ? <div className="mt-3 grid grid-cols-1 gap-2"><p className={`text-[12px] font-semibold ${appTextStrongClass}`}>{mortgageLenderLabel}</p><p className={`text-xl font-bold ${appTextStrongClass}`}>{formatMortgageBalanceAmount(details.currentMortgageBalance)}</p>{[{label:t('mortgages.card.monthlyPayment'),value:formatMortgageOperatingAmount(details.monthlyMortgagePayment)},{label:t('properties.mortgageImpact.interestRate'),value:mortgageRateValue !== null ? `${formatPercentage(mortgageRateValue,2)} ${mortgageRateTypeLabel}` : t('common.notSpecified')},{label:t('properties.mortgageImpact.remainingTerm'),value:mortgageRemainingTermLabel},{label:'LTV',value:mortgageLtv !== null ? formatPercentage(mortgageLtv,1) : t('common.notSpecified')}].map(row=><div key={row.label} className="flex items-center justify-between gap-2 border-t border-[var(--app-border)] pt-2 text-[11px]"><span className={appTextMutedClass}>{row.label}</span><span className={`font-semibold ${appTextStrongClass}`}>{row.value}</span></div>)}</div> : <p className={`mt-2 text-xs ${appTextMutedClass}`}>{mortgageEmptyTitle}</p>}
+            </div>
+            <div className={`${nestedPanelClass} ${cardPaddingClass}`}>
+              <div className="flex items-center justify-between gap-2"><h3 className={`text-sm font-semibold ${appTextStrongClass}`}>{t('propertiesUi.leaseAndTenancy')}</h3><button type="button" onClick={() => onEdit(property, 'lease-tenancy')} className={sectionEditButtonClass} title={t('common.edit')}><Edit className="h-3.5 w-3.5 text-slate-700" strokeWidth={2.2} /><span className="sr-only">{t('common.edit')}</span></button></div>
+              <div className="mt-2">{renderInfoGrid(leaseSummaryItems)}</div>
+            </div>
+            <div className={`${nestedPanelClass} ${cardPaddingClass}`}>
+              <div className="flex items-center justify-between gap-2"><h3 className={`text-sm font-semibold ${appTextStrongClass}`}>{isSpanish ? 'Gastos' : 'Expense History'}</h3></div>
+              <ExpenseHistory property={property} rules={propertyExpenseRules} obligations={expenseObligations} payments={expensePayments} />
+            </div>
+            <div className={`${nestedPanelClass} ${cardPaddingClass}`}>
+              <div className="flex items-center justify-between gap-2"><h3 className={`text-sm font-semibold ${appTextStrongClass}`}>{t('nav.documents')}</h3><button type="button" onClick={() => setActiveTab('documents')} className="text-[11px] font-medium text-[var(--app-nav-active-fg)]">{t('propertiesUi.viewAll')} <ChevronRight className="inline h-3.5 w-3.5" /></button></div>
+              {uploadedDocuments.length > 0 ? <div className="mt-2 divide-y divide-[var(--app-border)]">{uploadedDocuments.slice(0,3).map((document)=><button key={document.id} type="button" onClick={()=>setActiveTab('documents')} className="flex w-full items-center gap-2 py-2 text-left"><FileText className="h-4 w-4 shrink-0 text-blue-700"/><span className={`min-w-0 flex-1 truncate text-[11px] font-medium ${appTextStrongClass}`}>{document.name}</span><span className={`shrink-0 text-[10px] ${appTextMutedClass}`}>{document.uploadedAt ? formatLanguageDate(document.uploadedAt) : document.typeLabel}</span></button>)}</div> : <p className={`mt-2 text-xs ${appTextMutedClass}`}>{t('propertiesUi.noDocumentsUploaded')}</p>}
+            </div>
           </section>
         </div>
       ) : null}
@@ -2479,414 +2502,75 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
       ) : null}
 
       {activeTab === 'finances' ? (
-        <div className="space-y-4 px-5 py-5">
-          <div className="overflow-hidden rounded-[24px] border border-[rgba(226,232,240,0.9)] bg-[linear-gradient(180deg,rgba(255,255,255,0.98),rgba(252,253,255,0.96))] shadow-[0_14px_34px_-30px_rgba(15,23,42,0.10)]">
-            <div className="grid grid-cols-1 divide-y divide-[rgba(226,232,240,0.72)] md:grid-cols-2 md:divide-x md:divide-y-0 xl:grid-cols-[1.34fr_0.98fr_0.98fr_1.08fr]">
-              {financeKpis.map((metric) => {
-                const Icon = metric.icon;
-                const iconToneClass =
-                  metric.tone === 'warning'
-                    ? 'bg-amber-50/80 text-amber-500'
-                    : metric.tone === 'info'
-                    ? 'bg-cyan-50/80 text-cyan-500'
-                    : 'bg-emerald-50/80 text-emerald-500';
+        <div className="property-finances-layout px-4 py-3 sm:px-5">
+          <section className="property-finances-kpis grid grid-cols-2 gap-2.5 xl:grid-cols-4">
+            {financeKpis.map((metric, index) => {
+              const Icon = metric.icon;
+              const metricIsPositive = index === 0 ? details.netMonthlyCashflow >= 0 : index === 1 ? details.netYield >= 0 : index === 2 ? details.roce >= 0 : annualValueCreation >= 0;
+              const tone = metricIsPositive ? successValueClass : dangerValueClass;
+              return <article key={metric.label} className="property-finances-card flex min-w-0 items-center gap-3 px-3.5 py-3 sm:px-4">
+                <span className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full ${index === 2 ? 'bg-blue-50 text-blue-700' : index === 3 ? 'bg-amber-50 text-amber-600' : 'bg-emerald-50 text-emerald-700'}`}><Icon className="h-5 w-5" /></span>
+                <div className="min-w-0"><p className="truncate text-[14px] font-semibold text-slate-600">{metric.label}</p><p className={`mt-0.5 truncate text-[clamp(1.75rem,3.05vh,2.6rem)] font-bold leading-tight tracking-[-0.05em] ${tone}`}>{metric.value}</p>{index === 0 ? <p className={`truncate text-[14px] ${appTextMutedClass}`}>{t('dashboardUi.propertiesOnly.netMonthlyCashflowTitle')}</p> : null}</div>
+              </article>;
+            })}
+          </section>
 
-                return (
-                  <div
-                    key={metric.label}
-                    className={`flex min-h-[104px] items-center gap-3 px-5 py-5 xl:px-6 ${
-                      metric.emphasis === 'primary'
-                        ? 'bg-[linear-gradient(180deg,#fbfffd_0%,#ffffff_100%)]'
-                        : 'bg-[linear-gradient(180deg,rgba(255,255,255,0.96),rgba(253,254,255,0.92))]'
-                    }`}
-                  >
-                    <div className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-[12px] border border-white/80 shadow-[inset_0_1px_0_rgba(255,255,255,0.9)] ${iconToneClass}`}>
-                      <Icon className="h-5 w-5" />
-                    </div>
-                    <div className="min-w-0">
-                      <p className={`text-[11px] font-medium tracking-[-0.01em] ${appTextMutedClass}`}>
-                        {metric.label}
-                      </p>
-                      <p
-                        className={`mt-2 font-semibold tracking-[-0.055em] ${
-                          metric.emphasis === 'primary'
-                            ? `text-[2.05rem] ${details.netMonthlyCashflow >= 0 ? successValueClass : dangerValueClass}`
-                            : metric.tone === 'warning'
-                            ? `text-[1.5rem] text-emerald-700 dark:text-emerald-300`
-                            : metric.tone === 'info'
-                            ? `text-[1.5rem] ${accentValueClass}`
-                            : `text-[1.5rem] ${successValueClass}`
-                        }`}
-                      >
-                        {metric.value}
-                      </p>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1.7fr)_318px_286px] xl:items-stretch">
-            <section className="overflow-hidden rounded-[24px] border border-[rgba(226,232,240,0.82)] bg-[linear-gradient(180deg,rgba(255,255,255,0.985),rgba(251,252,254,0.96))] shadow-[0_14px_34px_-30px_rgba(15,23,42,0.10)]">
-              <div className="border-b border-[rgba(226,232,240,0.72)] px-5 py-4">
-                <h4 className={`text-[1.02rem] font-semibold tracking-[-0.025em] ${appTextStrongClass}`}>
-                  {t('properties.labels.cashflow')}
-                </h4>
-              </div>
-              <div className="grid grid-cols-1 gap-5 px-5 py-5 lg:grid-cols-[minmax(282px,0.9fr)_minmax(0,1fr)] lg:items-center">
-                <div className="flex flex-col items-center justify-center">
-                  <div className="relative mx-auto aspect-square w-full max-w-[348px]">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <PieChart>
-                        <Pie
-                          data={pieData.filter((segment) => segment.value > 0)}
-                          dataKey="value"
-                          nameKey="name"
-                          innerRadius={82}
-                          outerRadius={126}
-                          paddingAngle={3}
-                          stroke="#ffffff"
-                          strokeWidth={4}
-                        >
-                          {pieData.filter((segment) => segment.value > 0).map((entry) => (
-                            <Cell key={entry.name} fill={entry.color} />
-                          ))}
-                        </Pie>
-                        <Tooltip content={<CustomTooltip />} />
-                      </PieChart>
-                    </ResponsiveContainer>
-                    <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center px-12 text-center">
-                      <p className={`max-w-[150px] text-[11px] font-medium leading-4 ${appTextMutedClass}`}>
-                        {t('properties.form.netMonthlyCashflow')}
-                      </p>
-                      <p
-                        className={`mt-2 text-[2.2rem] font-semibold tracking-[-0.065em] ${
-                          details.netMonthlyCashflow >= 0 ? successValueClass : dangerValueClass
-                        }`}
-                      >
-                        {formatOperatingAmount(details.netMonthlyCashflow)}
-                      </p>
-                      <p className={`mt-2 text-[12px] leading-4 ${appTextMutedClass}`}>
-                        {formatOperatingAmount(details.monthlyRent)} in · {formatOperatingAmount(details.totalMonthlyExpenses)} out
-                      </p>
-                    </div>
-                  </div>
+          <section className="property-finances-row property-finances-primary grid gap-3">
+            <article className="property-finances-card min-w-0 p-3.5 sm:p-4">
+              <h3 className={`text-base font-bold tracking-[-0.03em] ${appTextStrongClass}`}>{t('properties.labels.monthlyCashflowBreakdown')}</h3>
+              <div className="property-finances-chart-grid mt-2 grid min-w-0 items-center gap-3">
+                <div className="property-finances-donut relative mx-auto aspect-square w-full max-w-[288px]">
+                  <ResponsiveContainer width="100%" height="100%"><PieChart><Pie data={pieData.filter((segment) => segment.value > 0)} dataKey="value" nameKey="name" innerRadius="62%" outerRadius="88%" paddingAngle={2} stroke="#fff" strokeWidth={2}>{pieData.filter((segment) => segment.value > 0).map((entry) => <Cell key={entry.name} fill={entry.color} />)}</Pie><Tooltip content={<CustomTooltip />} /></PieChart></ResponsiveContainer>
+                  <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center px-4 text-center"><span className={`text-[12px] ${appTextMutedClass}`}>{t('properties.form.netMonthlyCashflow')}</span><strong className={`mt-1 text-[clamp(1.25rem,2.3vh,1.8rem)] leading-tight ${details.netMonthlyCashflow >= 0 ? successValueClass : dangerValueClass}`}>{formatOperatingAmount(details.netMonthlyCashflow)}</strong><span className={`mt-1 text-[12px] ${appTextMutedClass}`}>{t('properties.labels.monthly')}</span></div>
                 </div>
-
-                <div className="grid grid-cols-1 gap-3">
-                  {breakdownCards.map((card) => (
-                    <div
-                      key={card.label}
-                      className={`rounded-[18px] border px-4 py-3 shadow-[inset_0_1px_0_rgba(255,255,255,0.86)] ${
-                        card.emphasis === 'major'
-                          ? 'min-h-[74px]'
-                          : card.emphasis === 'strongOutflow'
-                          ? 'min-h-[66px]'
-                          : 'min-h-[64px]'
-                      }`}
-                      style={{ backgroundColor: card.surface, borderColor: card.border }}
-                    >
-                      <div className="flex items-start justify-between gap-4">
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2">
-                            <span
-                              className={`h-3 w-3 shrink-0 rounded-full ${chartDotRingClass}`}
-                              style={{ backgroundColor: card.color }}
-                            />
-                            <p
-                              className={`truncate text-[0.98rem] font-medium tracking-[-0.02em] ${
-                                card.emphasis === 'major' || card.emphasis === 'strongOutflow'
-                                  ? appTextStrongClass
-                                  : 'text-slate-600'
-                              }`}
-                            >
-                              {card.label}
-                            </p>
-                          </div>
-                          <div className="mt-1 flex items-center gap-2 pl-5">
-                            <span className="text-[12px] text-slate-500">{card.percentage}</span>
-                            <span className="text-[12px] text-slate-500">{card.amountShare}</span>
-                          </div>
-                        </div>
-                        <p
-                          className={`shrink-0 text-right font-semibold tracking-[-0.04em] ${
-                            card.emphasis === 'major' ? `text-[1.28rem] ${card.valueClass}` : `text-[1.08rem] ${card.valueClass}`
-                          }`}
-                        >
-                          {card.value}
-                        </p>
-                      </div>
-                    </div>
-                  ))}
+                <div className="min-w-0">
+                  {breakdownCards.map((card) => {
+                    const kind = getCashflowBreakdownKind(
+                      card.label,
+                      t('properties.labels.monthlyRent'),
+                      t('properties.form.netMonthlyCashflow')
+                    );
+                    return <div key={card.label} className={`flex min-w-0 items-center justify-between gap-2 border-b border-slate-200 py-2 last:border-0 ${kind === 'net' ? 'rounded-md bg-emerald-50 px-2 font-semibold' : ''}`}>
+                      <span className="flex min-w-0 items-center gap-2"><i className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ backgroundColor: card.color }} /><span className={`truncate text-[14px] ${appTextStrongClass}`}>{card.label}</span></span><span className={`shrink-0 text-right text-[14px] font-semibold ${card.valueClass}`}>{getCashflowBreakdownDisplayValue(card.value, kind, card.amount)}</span>
+                    </div>;
+                  })}
+                  <details className="mt-2"><summary className="cursor-pointer text-[12px] font-semibold text-blue-700">{t('propertiesUi.viewAll')}</summary><div className="mt-1 grid grid-cols-2 gap-x-3">{breakdownCards.map((card) => <p key={`${card.label}-share`} className={`py-1 text-[12px] ${appTextMutedClass}`}>{card.label}: {card.percentage} / {card.amountShare}</p>)}</div></details>
                 </div>
               </div>
-            </section>
+            </article>
+            <article className="property-finances-card min-w-0 p-3.5 sm:p-4">
+              <h3 className={`text-base font-bold tracking-[-0.03em] ${appTextStrongClass}`}>{t('dashboardUi.propertiesOnly.afterTaxCashflowTitle')}</h3>
+              <div className="mt-2 divide-y divide-slate-200">
+                <div className="flex justify-between gap-3 py-2 text-[12px]"><span className={appTextMutedClass}>{t('dashboardUi.propertiesOnly.netMonthlyCashflowTitle')}</span><strong className={appTextStrongClass}>{formatOperatingAmount(details.netMonthlyCashflow)}</strong></div>
+                <div className="flex justify-between gap-3 py-2 text-[12px]"><span className={appTextMutedClass}>{t('properties.labels.estimatedTax')}</span><strong className={dangerValueClass}>{taxRuntime.generic.estimatedTax > 0 ? `-${formatOperatingAmount(taxRuntime.generic.estimatedTax / 12)}` : '—'}</strong></div>
+              </div>
+              <div className={`mt-2 rounded-xl bg-emerald-50 px-3.5 py-2.5 ${details.netMonthlyCashflow - taxRuntime.generic.estimatedTax / 12 >= 0 ? '' : 'bg-rose-50'}`}><p className={`text-[12px] font-semibold ${appTextStrongClass}`}>{t('dashboardUi.propertiesOnly.afterTaxCashflowTitle')}</p><p className={`text-[clamp(1.45rem,2.6vh,2rem)] font-bold leading-tight ${taxRuntime.generic.estimatedTax > 0 ? (details.netMonthlyCashflow - taxRuntime.generic.estimatedTax / 12 >= 0 ? successValueClass : dangerValueClass) : appTextMutedClass}`}>{taxRuntime.generic.estimatedTax > 0 ? formatOperatingAmount(details.netMonthlyCashflow - taxRuntime.generic.estimatedTax / 12) : '—'}</p><p className={`text-[12px] ${appTextMutedClass}`}>{taxRuntime.generic.estimatedTax > 0 ? t('properties.labels.monthly') : t('dashboardUi.propertiesOnly.setTaxAssumptions')}</p></div>
+              <div className="mt-2 grid grid-cols-2 gap-2">{returnMetricRows.slice(0, 2).map((metric) => <div key={metric.label} className="rounded-lg bg-slate-50 px-2.5 py-2"><p className={`text-[12px] ${appTextMutedClass}`}>{metric.label}</p><p className={`text-sm font-bold ${metric.valueClass}`}>{metric.value}</p></div>)}</div>
+            </article>
+          </section>
 
-            <section className="overflow-hidden rounded-[24px] border border-[rgba(226,232,240,0.82)] bg-[linear-gradient(180deg,rgba(255,255,255,0.98),rgba(251,252,254,0.95))] shadow-[0_14px_32px_-30px_rgba(15,23,42,0.10)]">
-              <div className="border-b border-[rgba(226,232,240,0.72)] px-5 py-4">
-                <h4 className={`text-[1.02rem] font-semibold tracking-[-0.025em] ${appTextStrongClass}`}>
-                  {isSpanish ? 'Cashflow Breakdown' : 'Cashflow Breakdown'}
-                </h4>
+          <section className="property-finances-row property-finances-secondary grid gap-3">
+            <article className="property-finances-card min-w-0 p-3.5 sm:p-4">
+              <h3 className={`text-base font-bold tracking-[-0.03em] ${appTextStrongClass}`}>{t('properties.labels.ownCapitalInvested')}</h3>
+              <div className="mt-1 divide-y divide-slate-200">{details.ownCapitalInvested.status === 'incomplete' ? <p className={`py-2 text-xs ${appTextMutedClass}`}>{t('properties.labels.capitalDataIncomplete')}</p> : details.ownCapitalInvested.status === 'legacy-total' ? <div className="flex justify-between gap-2 py-2 text-xs"><span>{t('properties.labels.legacyTotal')}</span><strong>{formatOperatingAmount(details.ownCapitalInvested.total ?? 0)}</strong></div> : ownCapitalRows.map((row) => <div key={row.label} className="flex justify-between gap-2 py-1.5 text-[12px]"><span className={`truncate ${appTextMutedClass}`}>{row.label}</span><strong className={`shrink-0 ${appTextStrongClass}`}>{row.negative ? '-' : ''}{formatOperatingAmount(row.value)}</strong></div>)}</div>
+              {details.ownCapitalInvested.status === 'exact' ? <div className="mt-1 flex justify-between gap-2 rounded-lg bg-emerald-50 px-2.5 py-2 text-xs font-bold text-[#15803D]"><span>{t('properties.labels.ownCapitalInvested')}</span><span>{formatOperatingAmount(details.ownCapitalInvested.total ?? 0)}</span></div> : null}
+              <details className="mt-1"><summary className="cursor-pointer text-[12px] font-semibold text-blue-700">{t('properties.labels.investmentSummary')}</summary>{investmentSummaryRows.map((row) => <div key={row.label} className="flex justify-between gap-2 py-1 text-[12px]"><span className={appTextMutedClass}>{row.label}</span><strong className={row.valueClass}>{row.value}</strong></div>)}</details>
+            </article>
+            <article className="property-finances-card min-w-0 p-3.5 sm:p-4">
+              <div className="flex flex-wrap items-baseline justify-between gap-2"><h3 className={`text-base font-bold tracking-[-0.03em] ${appTextStrongClass}`}>{t('dashboard.annualValueCreation')}</h3><strong className={`text-xl font-bold ${annualValueCreation >= 0 ? successValueClass : dangerValueClass}`}>{formatValuationAmount(annualValueCreation)}</strong></div>
+              <div className="mt-2 flex h-7 overflow-hidden rounded-lg bg-slate-100" aria-label={t('dashboard.annualValueCreation')}>
+                {(() => { const total = annualWealthParts.reduce((sum, part) => sum + Math.abs(part.amount), 0) || 1; return annualWealthParts.map((part) => <div key={part.key} className="flex h-full min-w-0 items-center justify-center overflow-hidden px-1 text-[12px] font-bold" style={{ width: `${Math.abs(part.amount) / total * 100}%`, backgroundColor: part.color, color: part.key === 'appreciation' && part.amount >= 0 ? '#142238' : '#fff' }} title={`${part.label}: ${formatPercentage(Math.abs(part.amount) / total * 100, 1)}`} aria-label={`${part.label}: ${formatPercentage(Math.abs(part.amount) / total * 100, 1)}`}><span className="truncate">{formatPercentage(Math.abs(part.amount) / total * 100, 0)}</span></div>); })()}
               </div>
-              <div className="grid gap-2.5 px-4 py-4">
-                {breakdownCards.map((card) => (
-                  <div
-                    key={`${card.label}-compact`}
-                    className="flex items-center justify-between gap-3 rounded-[14px] border px-3.5 py-3 shadow-[inset_0_1px_0_rgba(255,255,255,0.82)]"
-                    style={{ backgroundColor: card.surface, borderColor: card.border }}
-                  >
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span
-                          className={`h-2.5 w-2.5 shrink-0 rounded-full ${chartDotRingClass}`}
-                          style={{ backgroundColor: card.color }}
-                        />
-                        <p className={`truncate text-[0.86rem] font-medium tracking-[-0.015em] ${appTextStrongClass}`}>
-                          {card.label}
-                        </p>
-                      </div>
-                    </div>
-                    <div className="text-right">
-                      <p className={`text-[1rem] font-semibold tracking-[-0.035em] ${card.valueClass}`}>{card.value}</p>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </section>
+              <div className="mt-2 grid gap-1">{annualWealthParts.map((part) => <div key={part.key} className="flex justify-between gap-2 text-[12px]"><span className="flex min-w-0 items-center gap-2"><i className="h-2.5 w-2.5 shrink-0 rounded-sm" style={{ backgroundColor: part.color }} /><span className={`truncate ${appTextMutedClass}`}>{part.label}</span></span><strong className={part.amount < 0 ? dangerValueClass : successValueClass}>{part.key === 'principal' ? formatMortgageOperatingAmount(part.amount) : part.key === 'appreciation' ? formatValuationAmount(part.amount) : formatOperatingAmount(part.amount)}</strong></div>)}</div>
+              <div className="mt-2 border-t border-slate-200 pt-2">{returnMetricRows.slice(2).map((metric) => <div key={metric.label} className="flex justify-between gap-2 py-0.5 text-[12px]"><span className={appTextMutedClass}>{metric.label}</span><strong className={metric.valueClass}>{metric.value}</strong></div>)}</div>
+            </article>
+          </section>
 
-            <section className="overflow-hidden rounded-[24px] border border-[rgba(226,232,240,0.82)] bg-[linear-gradient(180deg,rgba(255,255,255,0.98),rgba(252,253,255,0.95))] shadow-[0_14px_30px_-30px_rgba(15,23,42,0.10)]">
-              <div className="border-b border-[rgba(226,232,240,0.72)] px-5 py-4">
-                <h4 className={`text-[1.02rem] font-semibold tracking-[-0.025em] ${appTextStrongClass}`}>
-                  Cashflow Snapshot
-                </h4>
-              </div>
-              <div className="px-5 py-4">
-                <div className="space-y-3">
-                  {snapshotRows.map((row) => (
-                    <div key={row.label} className="flex items-center justify-between gap-3 border-b border-[rgba(226,232,240,0.72)] pb-3 last:border-b-0 last:pb-0">
-                      <span className={`text-[0.95rem] ${appTextMutedClass}`}>{row.label}</span>
-                      <span className={`text-[0.98rem] font-semibold tracking-[-0.03em] ${row.valueClass}`}>{row.value}</span>
-                    </div>
-                  ))}
-                </div>
-                <div className="mt-5 border-t border-[rgba(226,232,240,0.82)] pt-4">
-                  <div className="rounded-[18px] border border-[rgba(226,232,240,0.82)] bg-[linear-gradient(180deg,rgba(248,250,252,0.95),rgba(255,255,255,0.98))] px-4 py-4">
-                    <div className="flex items-center justify-between gap-3">
-                      <div className="min-w-0">
-                        <p className={`text-[1rem] font-semibold tracking-[-0.02em] ${appTextStrongClass}`}>
-                          {t('properties.form.netMonthlyCashflow')}
-                        </p>
-                        <p className={`mt-0.5 text-[12px] ${details.netMonthlyCashflow >= 0 ? successValueClass : dangerValueClass}`}>
-                          {formatPercentage(details.monthlyRent > 0 ? (details.netMonthlyCashflow / details.monthlyRent) * 100 : 0, 1)}
-                        </p>
-                      </div>
-                      <div className="text-right">
-                        <p
-                          className={`text-[1.7rem] font-semibold tracking-[-0.055em] ${
-                            details.netMonthlyCashflow >= 0 ? successValueClass : dangerValueClass
-                          }`}
-                        >
-                          {formatOperatingAmount(details.netMonthlyCashflow)}
-                        </p>
-                      </div>
-                    </div>
-                  </div>
-                  <div className="mt-3 rounded-[18px] border border-[rgba(209,228,255,0.9)] bg-[linear-gradient(180deg,rgba(242,247,255,0.98),rgba(255,255,255,0.98))] px-4 py-4">
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0">
-                        <p className={`text-[0.98rem] font-semibold tracking-[-0.02em] ${appTextStrongClass}`}>
-                          Cashflow after taxes
-                        </p>
-                        <p className={`mt-1 text-[11px] ${cashflowAfterTaxesRow.helperTextClass}`}>
-                          {cashflowAfterTaxesRow.helperText}
-                        </p>
-                      </div>
-                      <p className={`text-right text-[1.02rem] font-semibold tracking-[-0.03em] ${cashflowAfterTaxesRow.valueClass}`}>
-                        {cashflowAfterTaxesRow.value}
-                      </p>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </section>
-          </div>
-
-          <div className="grid grid-cols-1 gap-4 xl:grid-cols-[0.98fr_1.1fr_0.9fr]">
-            <section className="overflow-hidden rounded-[24px] border border-[rgba(226,232,240,0.82)] bg-[linear-gradient(180deg,rgba(255,255,255,0.98),rgba(252,253,255,0.95))] shadow-[0_14px_32px_-30px_rgba(15,23,42,0.10)]">
-              <div className="border-b border-[rgba(226,232,240,0.72)] px-5 py-4">
-                <h4 className={`text-[1.02rem] font-semibold tracking-[-0.025em] ${appTextStrongClass}`}>{t('properties.labels.ownCapitalInvested')}</h4>
-              </div>
-              <div className="px-5 py-3">
-                {details.ownCapitalInvested.status === 'incomplete' ? (
-                  <p className={`py-3 text-[0.95rem] ${appTextMutedClass}`}>{t('properties.labels.capitalDataIncomplete')}</p>
-                ) : details.ownCapitalInvested.status === 'legacy-total' ? (
-                  <div className="flex items-center justify-between gap-3 py-3">
-                    <span className={`text-[0.98rem] ${appTextMutedClass}`}>{t('properties.labels.legacyTotal')}</span>
-                    <span className={`text-right text-[1.42rem] font-semibold tracking-[-0.04em] ${successValueClass}`}>{formatOperatingAmount(details.ownCapitalInvested.total ?? 0)}</span>
-                  </div>
-                ) : (
-                  <>
-                    {ownCapitalRows.map((row) => (
-                      <div key={row.label} className="flex items-center justify-between gap-3 border-b border-[rgba(226,232,240,0.72)] py-3 last:border-b-0">
-                        <span className={`text-[0.98rem] ${appTextMutedClass}`}>{row.label}</span>
-                        <span className={`text-right text-[1.08rem] font-semibold tracking-[-0.04em] ${appTextStrongClass}`}>{row.negative ? '−' : ''}{formatOperatingAmount(row.value)}</span>
-                      </div>
-                    ))}
-                    <div className={`flex items-center justify-between gap-3 border-t border-[rgba(226,232,240,0.82)] py-3 text-[1.08rem] font-semibold ${successValueClass}`}>
-                      <span>{t('properties.labels.ownCapitalInvested')}</span>
-                      <span>{formatOperatingAmount(details.ownCapitalInvested.total ?? 0)}</span>
-                    </div>
-                  </>
-                )}
-              </div>
-            </section>
-            <section className="overflow-hidden rounded-[24px] border border-[rgba(226,232,240,0.82)] bg-[linear-gradient(180deg,rgba(255,255,255,0.98),rgba(252,253,255,0.95))] shadow-[0_14px_32px_-30px_rgba(15,23,42,0.10)]">
-              <div className="border-b border-[rgba(226,232,240,0.72)] px-5 py-4">
-                <h4 className={`text-[1.02rem] font-semibold tracking-[-0.025em] ${appTextStrongClass}`}>
-                  {t('properties.labels.investmentSummary')}
-                </h4>
-              </div>
-              <div className="px-5 py-3">
-                {investmentSummaryRows.map((row) => (
-                  <div
-                    key={row.label}
-                    className="flex items-center justify-between gap-3 border-b border-[rgba(226,232,240,0.72)] py-3 last:border-b-0 last:pb-1"
-                  >
-                    <span className={`text-[0.98rem] ${row.emphasize ? appTextStrongClass : appTextMutedClass}`}>{row.label}</span>
-                    <span
-                      className={`text-right font-semibold tracking-[-0.04em] ${
-                        row.emphasize ? `text-[1.42rem] ${row.valueClass}` : `text-[1.08rem] ${row.valueClass}`
-                      }`}
-                    >
-                      {row.value}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            </section>
-
-            <section className="overflow-hidden rounded-[24px] border border-[rgba(226,232,240,0.82)] bg-[linear-gradient(180deg,rgba(255,255,255,0.98),rgba(252,253,255,0.95))] shadow-[0_14px_32px_-30px_rgba(15,23,42,0.10)]">
-              <div className="border-b border-[rgba(226,232,240,0.72)] px-5 py-4">
-                <h4 className={`text-[1.02rem] font-semibold tracking-[-0.025em] ${appTextStrongClass}`}>
-                  {t('properties.labels.profitabilityAndReturns')}
-                </h4>
-              </div>
-              <div className="grid grid-cols-1 gap-px bg-[rgba(241,245,249,0.88)] sm:grid-cols-2">
-                {returnMetricRows.map((metric) => {
-                  const Icon = metric.icon;
-
-                  return (
-                    <div key={metric.label} className="flex items-start gap-3 bg-[linear-gradient(180deg,rgba(255,255,255,0.985),rgba(252,253,255,0.95))] px-5 py-4">
-                      <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-[12px] border border-white/80 bg-slate-50/75 text-slate-500 shadow-[inset_0_1px_0_rgba(255,255,255,0.9)]">
-                        <Icon className="h-4.5 w-4.5" />
-                      </div>
-                      <div className="min-w-0">
-                        <p className={`text-[11px] font-semibold uppercase tracking-[0.18em] ${appTextSoftClass}`}>
-                          {metric.label}
-                        </p>
-                        <p className={`mt-2 text-[1.3rem] font-semibold tracking-[-0.05em] ${metric.valueClass}`}>
-                          {metric.value}
-                        </p>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </section>
-
-            <section className="overflow-hidden rounded-[24px] border border-[rgba(226,232,240,0.82)] bg-[linear-gradient(180deg,rgba(255,255,255,0.98),rgba(252,253,255,0.95))] shadow-[0_14px_32px_-30px_rgba(15,23,42,0.10)]">
-              <div className="border-b border-[rgba(226,232,240,0.72)] px-5 py-4">
-                <h4 className={`text-[1.02rem] font-semibold tracking-[-0.025em] ${appTextStrongClass}`}>
-                  {t('dashboard.propertyEngine')}
-                </h4>
-              </div>
-              <div className="px-5 py-4">
-                <div className="rounded-[18px] border border-[rgba(209,234,223,0.95)] bg-[linear-gradient(180deg,#fbfffd_0%,#ffffff_100%)] px-4 py-4 shadow-[inset_0_1px_0_rgba(255,255,255,0.88)]">
-                  <div className="flex items-start justify-between gap-4">
-                    <div className="min-w-0">
-                      <p className={`text-[11px] font-semibold uppercase tracking-[0.18em] ${appTextSoftClass}`}>
-                        {t('dashboard.annualValueCreation')}
-                      </p>
-                    </div>
-                    <TrendingUp className="mt-0.5 h-5 w-5 shrink-0 text-emerald-500" />
-                  </div>
-                  <p className={`mt-3 text-[2rem] font-semibold tracking-[-0.06em] ${successValueClass}`}>
-                    {formatValuationAmount(annualValueCreation)}
-                  </p>
-                </div>
-                <div className="mt-4 space-y-3">
-                  {propertyEngineRows.map((row) => (
-                    <div key={row.label} className="flex items-center justify-between gap-3 border-b border-[rgba(226,232,240,0.72)] pb-3 last:border-b-0 last:pb-0">
-                      <span className={`text-[0.98rem] ${appTextMutedClass}`}>{row.label}</span>
-                      <span className={`text-[1.06rem] font-semibold tracking-[-0.035em] ${appTextStrongClass}`}>{row.value}</span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            </section>
-          </div>
-
-          <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
-            <section className="overflow-hidden rounded-[24px] border border-[rgba(226,232,240,0.82)] bg-[linear-gradient(180deg,rgba(255,255,255,0.98),rgba(252,253,255,0.95))] shadow-[0_14px_32px_-30px_rgba(15,23,42,0.10)]">
-              <div className="flex items-center gap-3 border-b border-[rgba(226,232,240,0.72)] px-5 py-4">
-                <div className="flex h-9 w-9 items-center justify-center rounded-[12px] border border-white/80 bg-amber-50/75 text-amber-500 shadow-[inset_0_1px_0_rgba(255,255,255,0.9)]">
-                  <Coins className="h-4.5 w-4.5" />
-                </div>
-                <h4 className={`text-[1.02rem] font-semibold tracking-[-0.025em] ${appTextStrongClass}`}>
-                  {t('properties.labels.operatingExpenses')}
-                </h4>
-              </div>
-              <div className="px-5 py-3">
-                {operatingExpenseRows.map((row) => (
-                  <div key={row.label} className="flex items-center justify-between gap-3 border-b border-[rgba(226,232,240,0.72)] py-3 last:border-b-0">
-                    <span className={`text-[0.98rem] ${appTextMutedClass}`}>{row.label}</span>
-                    <span className={`text-[1rem] font-semibold tracking-[-0.03em] ${appTextStrongClass}`}>{row.value}</span>
-                  </div>
-                ))}
-                <div className="mt-3 flex items-center justify-between gap-3 rounded-[16px] border border-[rgba(241,230,201,0.9)] bg-amber-50/45 px-4 py-3 shadow-[inset_0_1px_0_rgba(255,255,255,0.88)]">
-                  <div className="flex items-center gap-2">
-                    <Banknote className="h-4.5 w-4.5 text-amber-500" />
-                    <span className={`text-[0.9rem] font-medium ${appTextStrongClass}`}>{t('properties.form.totalOperatingExpenses')}</span>
-                  </div>
-                  <span className={`text-[1.1rem] font-semibold tracking-[-0.04em] ${warningValueClass}`}>
-                    {formatOperatingAmount(details.annualOperatingExpenses)}
-                  </span>
-                </div>
-              </div>
-            </section>
-
-            <section className="overflow-hidden rounded-[24px] border border-[rgba(226,232,240,0.82)] bg-[linear-gradient(180deg,rgba(255,255,255,0.98),rgba(252,253,255,0.95))] shadow-[0_14px_32px_-30px_rgba(15,23,42,0.10)]">
-              <div className="flex items-center gap-3 border-b border-[rgba(226,232,240,0.72)] px-5 py-4">
-                <div className="flex h-9 w-9 items-center justify-center rounded-[12px] border border-white/80 bg-sky-50/75 text-sky-500 shadow-[inset_0_1px_0_rgba(255,255,255,0.9)]">
-                  <Shield className="h-4.5 w-4.5" />
-                </div>
-                <h4 className={`text-[1.02rem] font-semibold tracking-[-0.025em] ${appTextStrongClass}`}>
-                  {t('properties.labels.insurance')}
-                </h4>
-              </div>
-              <div className="px-5 py-3">
-                {insuranceRows.map((row) => (
-                  <div key={row.label} className="flex items-center justify-between gap-3 border-b border-[rgba(226,232,240,0.72)] py-3 last:border-b-0">
-                    <span className={`text-[0.98rem] ${appTextMutedClass}`}>{row.label}</span>
-                    <span className={`text-[1rem] font-semibold tracking-[-0.03em] ${appTextStrongClass}`}>{row.value}</span>
-                  </div>
-                ))}
-                <div className="mt-3 flex items-center justify-between gap-3 rounded-[16px] border border-[rgba(219,234,254,0.95)] bg-sky-50/45 px-4 py-3 shadow-[inset_0_1px_0_rgba(255,255,255,0.88)]">
-                  <div className="flex items-center gap-2">
-                    <Shield className="h-4.5 w-4.5 text-sky-500" />
-                    <span className={`text-[0.9rem] font-medium ${appTextStrongClass}`}>{t('properties.form.totalInsuranceCost')}</span>
-                  </div>
-                  <span className={`text-[1.1rem] font-semibold tracking-[-0.04em] ${infoValueClass}`}>
-                    {formatOperatingAmount(details.annualInsuranceExpenses)}
-                  </span>
-                </div>
-              </div>
-            </section>
-          </div>
+          <section className="property-finances-row property-finances-costs grid gap-3">
+            {[{ title: t('properties.labels.operatingExpenses'), rows: operatingExpenseRows, total: details.annualOperatingExpenses, icon: Coins, tone: 'amber' }, { title: t('properties.labels.insurance'), rows: insuranceRows, total: details.annualInsuranceExpenses, icon: Shield, tone: 'green' }].map((group) => { const Icon = group.icon; return <article key={group.title} className="property-finances-card min-w-0 p-3.5 sm:p-4"><header className="flex items-center justify-between gap-2"><h3 className={`text-sm font-bold ${appTextStrongClass}`}><Icon className="mr-1.5 inline h-4 w-4 text-blue-700" />{group.title}</h3><button type="button" onClick={() => onEdit(property, group.tone === 'amber' ? 'expenses' : 'insurance')} className="shrink-0 text-[14px] font-semibold text-blue-700">{t('propertiesUi.viewAll')} &gt;</button></header><div className="mt-1 divide-y divide-slate-200">{group.rows.map((row) => <div key={row.label} className="flex justify-between gap-2 py-1.5 text-[14px]"><span className={`truncate ${appTextMutedClass}`}>{row.label}</span><strong className={appTextStrongClass}>{row.value}</strong></div>)}</div><div className={`mt-1 flex justify-between gap-2 rounded-lg px-2.5 py-2 text-sm font-bold ${group.tone === 'amber' ? 'bg-amber-50 text-amber-900' : 'bg-emerald-50 finance-positive-value'}`}><span>{t('properties.labels.annualExpenses')}</span><span>{formatOperatingAmount(group.total)}</span></div></article>; })}
+          </section>
         </div>
       ) : null}
-
       {activeTab === 'mortgage' ? (
         <div className="space-y-5 px-5 py-5">
           <div className="space-y-4">

@@ -79,6 +79,8 @@ export const normalizeCashAccount = (account: Partial<CashAccount> & { id: strin
     balanceSnapshotAt: account.balanceSnapshotAt ?? null,
     connectionId: account.connectionId ?? null,
     isIncludedInPortfolio: account.isIncludedInPortfolio ?? true,
+    duplicateOfCashAccountId: account.duplicateOfCashAccountId ?? null,
+    duplicateAccountRejections: account.duplicateAccountRejections ?? [],
     status: account.status ?? 'active',
     syncStatus: account.syncStatus ?? (sourceType === 'manual' ? 'idle' : 'success'),
     lastSyncedAt: account.lastSyncedAt ?? null,
@@ -196,8 +198,18 @@ export const getCashAccountBalance = (account: CashAccount) =>
   normalizeBalance(account.currentBalance ?? account.balance);
 
 export const isCashAccountIncludedInPortfolio = (
-  account: Pick<CashAccount, 'sourceType' | 'isIncludedInPortfolio'>
-) => account.sourceType === 'manual' || account.isIncludedInPortfolio !== false;
+  account: Pick<CashAccount, 'sourceType' | 'isIncludedInPortfolio'> & Partial<Pick<CashAccount, 'duplicateOfCashAccountId'>>
+) => !account.duplicateOfCashAccountId && (account.sourceType === 'manual' || account.isIncludedInPortfolio !== false);
+
+export const findCashAccountDuplicateCandidates = (account: CashAccount, accounts: CashAccount[]) => {
+  const institutionKey = (value: string) => value.toLocaleLowerCase().replace(/\b(banco|bank|spain|sa)\b/g, '').replace(/[^a-z0-9]/g, '');
+  const key = institutionKey(account.institutionName);
+  if (!key || account.sourceType === 'manual' || account.duplicateOfCashAccountId) return [];
+  return accounts.filter((candidate) => candidate.id !== account.id && candidate.sourceType !== 'manual' &&
+    candidate.currency === account.currency && candidate.status === 'active' && account.status === 'active' &&
+    candidate.sourceType !== account.sourceType && institutionKey(candidate.institutionName) === key &&
+    !account.duplicateAccountRejections?.includes(candidate.id) && account.duplicateOfCashAccountId !== candidate.id);
+};
 
 export const isActiveCashAccountIncludedInPortfolio = (
   account: Pick<CashAccount, 'sourceType' | 'isIncludedInPortfolio' | 'status'>

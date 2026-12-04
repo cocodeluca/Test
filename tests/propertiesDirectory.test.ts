@@ -39,6 +39,39 @@ test('builds searchable property directory items and filters by occupancy', () =
   assert.equal(filterAndSortPropertyDirectoryItems(items, '', 'all', 'value')[0].property.id, 'property-1');
 });
 
+test('uses the explicitly selected primary image instead of the first gallery image', () => {
+  const property = makeProperty({
+    imageUrl: 'legacy-image',
+    imageUrls: ['gallery-first', 'gallery-primary'],
+    primaryImageIndex: 1,
+  });
+  const items = buildPropertyDirectoryItems([property], [makeMetrics('property-1', 280000, 1200, 175)], [], new Map([
+    ['property-1', 'gallery-primary'],
+  ]));
+
+  assert.equal(items[0].heroImageUrl, 'gallery-primary');
+});
+
+test('changing primary selection changes the directory hero image', () => {
+  const property = makeProperty({ imageUrls: ['gallery-first', 'gallery-second'], primaryImageIndex: 0 });
+  const metrics = [makeMetrics('property-1', 280000, 1200, 175)];
+  const first = buildPropertyDirectoryItems([property], metrics, [], new Map([['property-1', 'gallery-first']]));
+  const second = buildPropertyDirectoryItems([{ ...property, primaryImageIndex: 1 }], metrics, [], new Map([['property-1', 'gallery-second']]));
+
+  assert.equal(first[0].heroImageUrl, 'gallery-first');
+  assert.equal(second[0].heroImageUrl, 'gallery-second');
+});
+
+test('falls back to the first valid gallery image and then to no image', () => {
+  const galleryFallback = buildPropertyDirectoryItems([
+    makeProperty({ imageUrl: '', imageUrls: ['gallery-first', 'gallery-second'], primaryImageIndex: undefined }),
+  ], [makeMetrics('property-1', 280000, 1200, 175)], [], new Map([['property-1', 'gallery-first']]));
+  const noImage = buildPropertyDirectoryItems([makeProperty()], [makeMetrics('property-1', 280000, 1200, 175)]);
+
+  assert.equal(galleryFallback[0].heroImageUrl, 'gallery-first');
+  assert.equal(noImage[0].heroImageUrl, null);
+});
+
 test('renders property cards, empty-image fallback, search controls, and detail action', () => {
   const item = buildPropertyDirectoryItems([makeProperty()], [makeMetrics('property-1', 280000, 1200, 175)])[0];
   let openedId = '';

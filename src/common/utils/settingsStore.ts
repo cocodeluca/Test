@@ -58,6 +58,7 @@ const safeLocalStorageRemove = (key: string): void => {
 };
 
 export const DEFAULT_SETTINGS: AppSettings = {
+  automaticReconciliationEnabled: false,
   profile: {
     name: 'Portfolio Owner',
     email: '',

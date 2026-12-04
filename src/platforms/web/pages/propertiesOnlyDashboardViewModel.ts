@@ -1,7 +1,7 @@
-import type { CashAccount, ExpenseObligation, ExpensePayment, Property, PropertyMetrics } from '../../../common/types';
+import type { CashAccount, ExpenseObligation, ExpensePayment, Mortgage, Property, PropertyExpenseRule, PropertyMetrics } from '../../../common/types';
 import type { DisplayCurrency } from '../../../common/types/settings';
 import type { PortfolioAlert } from '../../../common/utils/alerts';
-import type { MortgageDebtPaydownSummary } from '../../../common/utils/calculations';
+import { calculateDeductibleOneOffTaxBenefit, type MortgageDebtPaydownSummary } from '../../../common/utils/calculations';
 import { isActiveCashAccountIncludedInPortfolio } from '../../../common/utils/cashAccounts';
 import { toCivilDate } from '../../../common/utils/civilDate';
 import {
@@ -9,7 +9,7 @@ import {
   type CurrencyRates,
 } from '../../../common/utils/currency';
 
-export type DashboardCoverageStatus = 'available' | 'partial' | 'unavailable';
+export type DashboardCoverageStatus = 'available' | 'partial' | 'unavailable' | 'incomplete';
 
 export interface DashboardCoverage {
   status: DashboardCoverageStatus;
@@ -34,6 +34,11 @@ export interface PropertiesOnlyPropertyRow {
   monthlyOperatingResult: number | null;
   monthlyTotalExpenses: number | null;
   monthlyNetCashflow: number | null;
+  actualTrailing12MonthsExpenses: number | null;
+  actualExpenseHistoryIncomplete: boolean;
+  ambiguousExpensePaymentOverlap: boolean;
+  oneTimeTaxEstimateIncomplete: boolean;
+  afterTaxOneTimeAdjustment: number | null;
   currentEstimatedValue: number | null;
   investedCapital: number | null;
   grossYield: number | null;
@@ -50,6 +55,8 @@ export interface PropertiesOnlyDashboardViewModel {
     totalMonthlyExpenses: DashboardCoveredAmount;
     netMonthlyCashflow: DashboardCoveredAmount;
     afterTaxMonthlyCashflow: DashboardCoveredAmount;
+    actualTrailing12MonthsExpenses: DashboardCoveredAmount;
+    actualExpenseHistoryCoverage: 'incomplete';
     margin: number | null;
   };
   liquidity: DashboardCoveredAmount;
@@ -89,6 +96,9 @@ export interface PropertiesOnlyDashboardViewModel {
 interface BuildPropertiesOnlyDashboardViewModelArgs {
   expenseObligations?: ExpenseObligation[];
   expensePayments?: ExpensePayment[];
+  expenseRules?: PropertyExpenseRule[];
+  mortgages?: Mortgage[];
+  asOfDate?: Date;
   asOfMonth?: string;
   properties: Property[];
   propertyMetrics: PropertyMetrics[];
@@ -163,6 +173,9 @@ export const buildPropertiesOnlyDashboardViewModel = ({
   properties,
   expenseObligations = [],
   expensePayments = [],
+  expenseRules = [],
+  mortgages = [],
+  asOfDate = new Date(),
   asOfMonth = (() => { const today = toCivilDate(new Date()); return `${today.year}-${String(today.month).padStart(2, '0')}`; })(),
   propertyMetrics,
   cashAccounts,
@@ -174,6 +187,14 @@ export const buildPropertiesOnlyDashboardViewModel = ({
   monthlyAfterTaxCashflow = null,
 }: BuildPropertiesOnlyDashboardViewModelArgs): PropertiesOnlyDashboardViewModel => {
   const metricsById = new Map(propertyMetrics.map((metric) => [metric.id, metric]));
+  const expenseRulesById = new Map(expenseRules.map((rule) => [rule.id, rule]));
+  const oneTimeRuleIds = new Set(expenseRules.filter((rule) => rule.frequency === 'ONE_TIME').map((rule) => rule.id));
+  const trailingStartDate = new Date(asOfDate);
+  trailingStartDate.setFullYear(asOfDate.getFullYear() - 1);
+  const trailingStart = toCivilDate(trailingStartDate);
+  const trailingStartIso = `${trailingStart.year}-${String(trailingStart.month).padStart(2, '0')}-${String(trailingStart.day).padStart(2, '0')}`;
+  const asOfCivilDate = toCivilDate(asOfDate);
+  const asOfIso = `${asOfCivilDate.year}-${String(asOfCivilDate.month).padStart(2, '0')}-${String(asOfCivilDate.day).padStart(2, '0')}`;
   const rows = properties.map<PropertiesOnlyPropertyRow>((property) => {
     const metric = metricsById.get(property.id);
     const sourceOperatingCurrency = metric?.operatingDisplayCurrency ?? property.operatingCurrency ?? property.currency;
@@ -234,18 +255,73 @@ export const buildPropertiesOnlyDashboardViewModel = ({
     // One-off canonical expense payments are actual costs for their payment month.
     // Payments against configured recurring bills are already in the projected
     // property expense baseline and must not be added a second time.
-    const oneTimeIds = new Set(expenseObligations.filter((item) =>
-      item.propertyId === property.id && !item.expenseRuleId
-    ).map((item) => item.id));
-    const oneTimeCosts = expensePayments.filter((payment) =>
-      payment.propertyId === property.id &&
-      payment.paidDate.startsWith(asOfMonth) &&
-      payment.allocations.some((allocation) => oneTimeIds.has(allocation.obligationId))
-    ).reduce((sum, payment) => {
-      const converted = convertCurrencyWithCoverage(payment.amount, payment.currency,
-        operatingDisplayCurrency, fxRates);
-      return converted.available ? sum + (converted.value ?? 0) : Number.NaN;
-    }, 0);
+    const oneTimeObligations = new Map(expenseObligations
+      .filter((item) => item.propertyId === property.id &&
+        (item.isOneTime || !item.expenseRuleId || oneTimeRuleIds.has(item.expenseRuleId)))
+      .map((item) => [item.id, item]));
+    let oneTimeCosts = 0;
+    let deductibleOneTimeCostsNative = 0;
+    let hasUnknownTaxTreatment = false;
+    let oneTimeTaxFxAvailable = true;
+    const trailingCanonicalPayments: Array<{ paidDate: string; amount: number; currency: DisplayCurrency; legacyId?: string }> = [];
+    expensePayments.filter((payment) => payment.propertyId === property.id).forEach((payment) => {
+      payment.allocations.forEach((allocation) => {
+        const obligation = oneTimeObligations.get(allocation.obligationId);
+        if (!obligation || !Number.isFinite(allocation.amount)) return;
+        if (payment.paidDate.startsWith(asOfMonth)) {
+          const taxTreatment = obligation.taxTreatment ??
+            (obligation.expenseRuleId ? expenseRulesById.get(obligation.expenseRuleId)?.taxTreatment : undefined) ?? 'unknown';
+          const converted = convertCurrencyWithCoverage(allocation.amount, payment.currency, operatingDisplayCurrency, fxRates);
+          if (!converted.available) oneTimeCosts = Number.NaN;
+          else if (Number.isFinite(oneTimeCosts)) oneTimeCosts += converted.value ?? 0;
+          const native = convertCurrencyWithCoverage(allocation.amount, payment.currency,
+            property.operatingCurrency ?? property.currency, fxRates);
+          if (!native.available) oneTimeTaxFxAvailable = false;
+          else if (taxTreatment === 'deductible') deductibleOneTimeCostsNative += native.value ?? 0;
+          if (taxTreatment === 'unknown') hasUnknownTaxTreatment = true;
+        }
+      });
+      if (payment.paidDate >= trailingStartIso && payment.paidDate <= asOfIso) {
+        payment.allocations.forEach((allocation) => {
+          if (expenseObligations.some((item) => item.id === allocation.obligationId && item.propertyId === property.id)) {
+            trailingCanonicalPayments.push({ paidDate: payment.paidDate, amount: allocation.amount, currency: payment.currency,
+              legacyId: allocation.legacyPaymentHistoryId });
+          }
+        });
+      }
+    });
+    const legacyHistory = (property.recurringExpenses ?? []).flatMap((expense) => expense.paymentHistory ?? [])
+      .filter((entry) => {
+        const paymentDate = new Date(entry.paymentDate);
+        return !Number.isNaN(paymentDate.getTime()) && paymentDate >= trailingStartDate && paymentDate <= asOfDate;
+      });
+    const legacyHistoryIds = new Set(legacyHistory.map((entry) => entry.id));
+    const linkedLegacyIds = new Set(trailingCanonicalPayments.map((payment) => payment.legacyId)
+      .filter((id): id is string => Boolean(id && legacyHistoryIds.has(id))));
+    const ambiguousExpensePaymentOverlap = trailingCanonicalPayments.some((canonical) =>
+      (!canonical.legacyId || !legacyHistoryIds.has(canonical.legacyId)) &&
+      legacyHistory.some((legacy) => legacy.paymentDate === canonical.paidDate && legacy.amount === canonical.amount));
+    const legacyActualNative = legacyHistory.reduce((sum, entry) =>
+      linkedLegacyIds.has(entry.id) ? sum : sum + entry.amount, 0);
+    const legacyActualConverted = convertCurrencyWithCoverage(
+      legacyActualNative,
+      property.operatingCurrency ?? property.currency, operatingDisplayCurrency, fxRates
+    );
+    let actualTrailing12MonthsExpenses: number | null = legacyActualConverted.available ? legacyActualConverted.value : null;
+    for (const payment of trailingCanonicalPayments) {
+      const converted = convertCurrencyWithCoverage(payment.amount, payment.currency, operatingDisplayCurrency, fxRates);
+      if (!converted.available) actualTrailing12MonthsExpenses = null;
+      else if (actualTrailing12MonthsExpenses !== null) actualTrailing12MonthsExpenses += converted.value ?? 0;
+    }
+    const deductibleTaxBenefit = oneTimeTaxFxAvailable && deductibleOneTimeCostsNative > 0
+      ? calculateDeductibleOneOffTaxBenefit(property, deductibleOneTimeCostsNative,
+          mortgages.find((mortgage) => mortgage.propertyId === property.id), fxRates)
+      : 0;
+    const convertedTaxBenefit = convertCurrencyWithCoverage(deductibleTaxBenefit,
+      property.operatingCurrency ?? property.currency, operatingDisplayCurrency, fxRates);
+    const afterTaxOneTimeAdjustment = Number.isFinite(oneTimeCosts) && convertedTaxBenefit.available
+      ? -oneTimeCosts + (convertedTaxBenefit.value ?? 0)
+      : null;
     const monthlyOperatingExpenses = convertedExpenses.available && Number.isFinite(oneTimeCosts)
       ? (convertedExpenses.value ?? 0) + oneTimeCosts
       : null;
@@ -275,6 +351,11 @@ export const buildPropertiesOnlyDashboardViewModel = ({
           : null,
       monthlyTotalExpenses,
       monthlyNetCashflow,
+      actualTrailing12MonthsExpenses,
+      actualExpenseHistoryIncomplete: true,
+      ambiguousExpensePaymentOverlap,
+      oneTimeTaxEstimateIncomplete: hasUnknownTaxTreatment,
+      afterTaxOneTimeAdjustment,
       currentEstimatedValue: convertedValue.available ? convertedValue.value : null,
       grossYield,
       investedCapital: convertedInvestedCapital.available ? convertedInvestedCapital.value : null,
@@ -288,6 +369,9 @@ export const buildPropertiesOnlyDashboardViewModel = ({
   const totalMonthlyExpenses = aggregateCoveredAmounts(
     rows.map((row) => row.monthlyTotalExpenses)
   );
+  const actualTrailing12MonthsExpenses = aggregateCoveredAmounts(rows.map((row) => row.actualTrailing12MonthsExpenses));
+  const oneTimeAfterTaxAdjustment = rows.reduce((sum, row) => sum + (row.afterTaxOneTimeAdjustment ?? 0), 0);
+  const hasTaxEstimateIncompleteOneOff = rows.some((row) => row.oneTimeTaxEstimateIncomplete);
   const valuation = aggregateCoveredAmounts(rows.map((row) => row.currentEstimatedValue));
   const ownCapitalInvested = aggregateCoveredAmounts(rows.map((row) => row.investedCapital));
   const activeCashAccounts = cashAccounts.filter(isActiveCashAccountIncludedInPortfolio);
@@ -379,13 +463,17 @@ export const buildPropertiesOnlyDashboardViewModel = ({
       afterTaxMonthlyCashflow: {
         value:
           monthlyAfterTaxCashflow !== null && netMonthlyCashflow.coverage.status === 'available'
-            ? monthlyAfterTaxCashflow
+            ? monthlyAfterTaxCashflow + oneTimeAfterTaxAdjustment
             : null,
         coverage:
-          monthlyAfterTaxCashflow === null
-            ? coverageFromCounts(0, 0)
-            : netMonthlyCashflow.coverage,
+          hasTaxEstimateIncompleteOneOff
+            ? { ...(monthlyAfterTaxCashflow === null ? coverageFromCounts(0, 0) : netMonthlyCashflow.coverage), status: 'incomplete' }
+            : monthlyAfterTaxCashflow === null
+              ? coverageFromCounts(0, 0)
+              : netMonthlyCashflow.coverage,
       },
+      actualTrailing12MonthsExpenses,
+      actualExpenseHistoryCoverage: 'incomplete',
       margin:
         grossRent.value !== null && grossRent.value !== 0 && noi.value !== null
           ? (noi.value / grossRent.value) * 100

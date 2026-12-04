@@ -10,7 +10,7 @@ import { DisplayCurrency } from '../types/settings';
 import { calculatePropertyTaxRuntime, getPropertyTaxProfile } from '../tax';
 import { convertCurrency, convertCurrencyWithCoverage, sumInCurrency } from './currency';
 import { getActiveLease, syncPropertyLeaseData } from './leaseUpdates';
-import { calculateRecurringExpensePortfolioSummary, ensureRecurringExpenses } from './recurringExpenses';
+import { calculateRecurringExpensePortfolioSummary, createRecurringExpense, ensureRecurringExpenses } from './recurringExpenses';
 import { compareCivilDates, parseCivilDate, toCivilDate } from './civilDate';
 import { isActiveCashAccountIncludedInPortfolio } from './cashAccounts';
 import {
@@ -135,6 +135,7 @@ export interface PropertyExpenseBreakdown {
   annualRecurringExpenses: number;
   monthlyRecurringExpenses: number;
   actualTrailing12MonthsExpenses: number;
+  actualTrailing12MonthsCoverage: 'unverified';
   projectedNext12MonthsExpenses: number;
 }
 
@@ -190,6 +191,8 @@ export interface PropertyFinancials {
   annualInsuranceExpenses: number;
   annualRecurringExpenses: number;
   actualTrailing12MonthsExpenses: number;
+  /** Payment history has no declared coverage window, so completeness cannot be proven. */
+  actualTrailing12MonthsCoverage: 'unverified';
   projectedNext12MonthsExpenses: number;
   annualMortgageInterest: number | null;
   annualPrincipalAmortized: number | null;
@@ -836,6 +839,7 @@ const getAnnualExpenseBreakdown = (
     annualRecurringExpenses,
     monthlyRecurringExpenses: annualRecurringExpenses / 12,
     actualTrailing12MonthsExpenses: recurringSummary.actualTrailing12Months,
+    actualTrailing12MonthsCoverage: 'unverified',
     projectedNext12MonthsExpenses: annualRecurringExpenses,
   };
 };
@@ -972,6 +976,27 @@ export const calculateSpainAfterTaxCashflowSummary = (
   monthlyAfterTaxCashflow: (annualNetCashflow - estimatedTax) / 12,
 });
 
+/** Tax impact of an explicitly deductible one-off, using the property's existing tax module. */
+export const calculateDeductibleOneOffTaxBenefit = (
+  property: Property,
+  amount: number,
+  mortgage?: Mortgage,
+  rateOverrides?: number | Partial<Record<DisplayCurrency, number>>
+): number => {
+  if (!Number.isFinite(amount) || amount <= 0) return 0;
+  const deductibleExpense = createRecurringExpense(
+    'custom', 'One-off deductible expense', property.country, 'yearly', 0,
+    { projectionMode: 'manual-annual-estimate', manualAnnualEstimate: amount }
+  );
+  const options = { requireCurrentActiveLease: true };
+  const baselineTax = calculatePropertyFinancials(property, mortgage, rateOverrides, options).estimatedAnnualTax;
+  const adjustedTax = calculatePropertyFinancials({
+    ...property,
+    recurringExpenses: [...(property.recurringExpenses ?? []), deductibleExpense],
+  }, mortgage, rateOverrides, options).estimatedAnnualTax;
+  return Math.max(baselineTax - adjustedTax, 0);
+};
+
 export const calculatePortfolioTaxPreview = (
   properties: Property[],
   mortgages: Mortgage[],
@@ -983,7 +1008,8 @@ export const calculatePortfolioTaxPreview = (
       const financials = calculatePropertyFinancials(
         property,
         findMortgageByProperty(property.id, mortgages),
-        rateOverrides
+        rateOverrides,
+        { requireCurrentActiveLease: true }
       );
       const estimatedAnnualTaxBase = financials.estimatedAnnualTax;
 
@@ -1043,19 +1069,21 @@ export const calculateOwnCapitalInvested = (
   const totalCashInvestedForPurchase = getNumericValue(property.totalCashInvestedForPurchase);
   const purchasePrice = getNumericValue(property.purchasePrice);
   const mortgageFinancing = getNumericValue(property.originalLoanAmount);
-  const hasDetailedPrimaryCosts = [
-    property.transferTaxAmount,
-    property.notaryCost,
-    property.registryCost,
-    property.renovationConservation,
-    property.renovationImprovements,
-    property.furnishingAndOther,
-  ].some((value) => getNumericValue(value) > 0);
-  const acquisitionCosts = hasDetailedPrimaryCosts
-    ? getNumericValue(property.transferTaxAmount) + getNumericValue(property.notaryCost) + getNumericValue(property.registryCost) + getNumericValue(property.agencyFees) + getNumericValue(property.legalAndGestoriaCosts)
-    : getNumericValue(property.acquisitionTaxes) + getNumericValue(property.notaryAndRegistryCosts) + getNumericValue(property.agencyFees) + getNumericValue(property.legalAndGestoriaCosts);
-  const initialRenovationAndSetup = hasDetailedPrimaryCosts
-    ? getNumericValue(property.renovationConservation) + getNumericValue(property.renovationImprovements) + getNumericValue(property.furnishingAndOther)
+  const detailedTransferTax = getNumericValue(property.transferTaxAmount);
+  const detailedNotaryAndRegistry = getNumericValue(property.notaryCost) + getNumericValue(property.registryCost);
+  const detailedRenovationAndSetup =
+    getNumericValue(property.renovationConservation) +
+    getNumericValue(property.renovationImprovements) +
+    getNumericValue(property.furnishingAndOther);
+  // Resolve each legacy group independently so itemizing one group cannot erase
+  // unrelated legacy values in another group. Prefer detailed equivalents once.
+  const acquisitionCosts =
+    (detailedTransferTax > 0 ? detailedTransferTax : getNumericValue(property.acquisitionTaxes)) +
+    (detailedNotaryAndRegistry > 0 ? detailedNotaryAndRegistry : getNumericValue(property.notaryAndRegistryCosts)) +
+    getNumericValue(property.agencyFees) +
+    getNumericValue(property.legalAndGestoriaCosts);
+  const initialRenovationAndSetup = detailedRenovationAndSetup > 0
+    ? detailedRenovationAndSetup
     : getNumericValue(property.renovationCosts) + getNumericValue(property.furnishingCosts);
   const hasKnownFinancing = !property.hasMortgage || mortgageFinancing > 0;
   const mortgageFinancingCosts = mortgage?.initialCostsPaidByOwner
@@ -1626,6 +1654,7 @@ export const calculatePropertyFinancials = (
     annualInsuranceExpenses: expenseBreakdown.annualInsuranceExpenses,
     annualRecurringExpenses: expenseBreakdown.annualRecurringExpenses,
     actualTrailing12MonthsExpenses: expenseBreakdown.actualTrailing12MonthsExpenses,
+    actualTrailing12MonthsCoverage: expenseBreakdown.actualTrailing12MonthsCoverage,
     projectedNext12MonthsExpenses: expenseBreakdown.projectedNext12MonthsExpenses,
     annualMortgageInterest: mortgageBreakdown.annualMortgageInterest,
     annualPrincipalAmortized: mortgageBreakdown.annualPrincipalAmortized,
@@ -2081,7 +2110,8 @@ export const calculatePortfolioMetrics = (
     calculatePropertyFinancials(
       property,
       findMortgageByProperty(property.id, mortgages),
-      rateOverrides
+      rateOverrides,
+      { requireCurrentActiveLease: true }
     )
   );
 
@@ -2284,6 +2314,7 @@ export const calculatePortfolioMetrics = (
     totalMonthlyOperatingExpenses,
     totalAnnualExpenses,
     actualTrailing12MonthsExpenses,
+    actualTrailing12MonthsCoverage: 'unverified',
     projectedNext12MonthsExpenses,
     totalMonthlyMortgagePayments,
     totalNetMonthlyCashflow,
@@ -2372,6 +2403,7 @@ export const calculatePropertyMetrics = (
       operatingDisplayCurrency,
       rateOverrides
     ),
+    actualTrailing12MonthsCoverage: financials.actualTrailing12MonthsCoverage,
     projectedNext12MonthsExpenses: convertCurrency(
       financials.projectedNext12MonthsExpenses,
       propertyCurrency,

@@ -52,6 +52,7 @@ import {
   type StoredOpenBankingConnection,
 } from '../server/openBankingStore';
 import { brokerApiPlugin } from '../server/brokerApiPlugin';
+import { createMemoryOAuthRecoveryStore } from '../server/operationalStore';
 import {
   createPlaidLinkToken,
   mapPlaidAccountsToCashAccounts,
@@ -2354,6 +2355,125 @@ test('deleting a missing disconnected provider record is idempotent for pre-fix 
     connectionId: 'connection-pre-fix',
     deleted: false,
   });
+});
+
+test('Sandbox test cleanup removes disconnected provider, cursor, Link, and OAuth recovery state', async (context) => {
+  const { store } = await createStoreFixture(context);
+  const disconnected = storedConnection({
+    accessToken: null,
+    itemId: null,
+    providerItemStatus: 'disconnected',
+    disconnectedAt: FIXED_NOW,
+    selectedAccountIds: [],
+    transactionSyncCursor: 'sandbox-cursor-to-delete',
+  });
+  await store.save(disconnected);
+  const linkSessions = createOpenBankingLinkSessionStore({
+    now: () => new Date(FIXED_NOW),
+    createId: () => 'sandbox-cleanup-link-session',
+  });
+  const linkSession = await linkSessions.create({
+    ownerUserId: disconnected.userId,
+    environment: 'sandbox',
+    connectionId: disconnected.id,
+  });
+  const oauthRecovery = createMemoryOAuthRecoveryStore();
+  await oauthRecovery.save({
+    id: 'sandbox-cleanup-oauth-state',
+    ownerUserId: disconnected.userId,
+    providerName: 'plaid',
+    environment: 'sandbox',
+    intent: 'reauthentication',
+    connectionId: disconnected.id,
+    linkSessionId: linkSession.id,
+    linkToken: 'sandbox-link-token-secret',
+    redirectUri: 'http://localhost:5173/oauth/plaid',
+    providerOAuthStateId: null,
+    receivedRedirectUri: null,
+    callbackReceivedAt: null,
+    completedConnectionId: null,
+    createdAt: FIXED_NOW,
+    expiresAt: '2026-09-17T15:05:00.000Z',
+    consumedAt: null,
+  });
+  const service = createOpenBankingService({
+    store,
+    plaid: makeGateway(),
+    linkSessions,
+    oauthRecovery,
+    now: () => new Date(FIXED_NOW),
+  });
+
+  const result = await service.deleteSandboxTestConnection(
+    { userId: disconnected.userId },
+    disconnected.id,
+    'sandbox'
+  );
+
+  assert.deepEqual(result, {
+    ok: true,
+    connectionId: disconnected.id,
+    deleted: true,
+    recoveryRecordsDeleted: 1,
+    linkSessionsDeleted: 1,
+  });
+  assert.equal(await store.loadOwned(recordScope(disconnected)), null);
+  assert.equal(await linkSessions.loadOwned(linkSession.id, disconnected.userId), null);
+  assert.deepEqual(await oauthRecovery.listOwned({
+    ownerUserId: disconnected.userId,
+    environment: 'sandbox',
+  }), []);
+
+  assert.deepEqual(
+    await service.deleteSandboxTestConnection(
+      { userId: disconnected.userId },
+      disconnected.id,
+      'sandbox'
+    ),
+    {
+      ok: true,
+      connectionId: disconnected.id,
+      deleted: false,
+      recoveryRecordsDeleted: 0,
+      linkSessionsDeleted: 0,
+    }
+  );
+});
+
+test('Sandbox test cleanup fails closed for active and Production Plaid connections', async (context) => {
+  const { store } = await createStoreFixture(context);
+  await store.save(storedConnection());
+  const service = makeService(store);
+  await assert.rejects(
+    service.deleteSandboxTestConnection(
+      { userId: 'owner-a' },
+      'connection-santander-1',
+      'sandbox'
+    ),
+    OpenBankingConnectionStateError
+  );
+  assert.ok(await store.loadOwned(sandboxScope('owner-a', 'connection-santander-1')));
+
+  const previousEnvironment = process.env.PLAID_ENV;
+  const previousRedirectUri = process.env.PLAID_REDIRECT_URI;
+  process.env.PLAID_ENV = 'production';
+  process.env.PLAID_REDIRECT_URI = 'https://portfolio.example/oauth/plaid';
+  try {
+    await assert.rejects(
+      service.deleteSandboxTestConnection(
+        { userId: 'owner-a' },
+        'connection-santander-1',
+        'production'
+      ),
+      OpenBankingConnectionStateError
+    );
+  } finally {
+    if (previousEnvironment === undefined) delete process.env.PLAID_ENV;
+    else process.env.PLAID_ENV = previousEnvironment;
+    if (previousRedirectUri === undefined) delete process.env.PLAID_REDIRECT_URI;
+    else process.env.PLAID_REDIRECT_URI = previousRedirectUri;
+  }
+  assert.ok(await store.loadOwned(sandboxScope('owner-a', 'connection-santander-1')));
 });
 
 test('refresh is blocked while disconnected without calling Plaid', async (context) => {

@@ -163,6 +163,17 @@ export interface OpenBankingService {
     connectionId: string,
     connectionEnvironment: PlaidEnvironment | null
   ): Promise<{ ok: true; connectionId: string; deleted: boolean }>;
+  deleteSandboxTestConnection(
+    principal: AuthenticatedOpenBankingPrincipal,
+    connectionId: string,
+    connectionEnvironment: PlaidEnvironment | null
+  ): Promise<{
+    ok: true;
+    connectionId: string;
+    deleted: boolean;
+    recoveryRecordsDeleted: number;
+    linkSessionsDeleted: number;
+  }>;
   listOwnedConnections(
     principal: AuthenticatedOpenBankingPrincipal
   ): Promise<{ connections: SanitizedOwnedProviderConnection[] }>;
@@ -1051,6 +1062,53 @@ export const createOpenBankingService = (dependencies: {
       }
       const deleted = await dependencies.store.deleteOwned(scope);
       return { ok: true, connectionId, deleted };
+    },
+
+    async deleteSandboxTestConnection(principal, connectionId, connectionEnvironment) {
+      const configuration = readPlaidPilotConfiguration();
+      if (configuration.environment !== 'sandbox') {
+        throw new OpenBankingConnectionStateError(
+          'Sandbox test cleanup is not available in the Production Plaid environment.'
+        );
+      }
+      requireFrontendEnvironment(connectionEnvironment, 'sandbox');
+      const scope = {
+        userId: principal.userId,
+        id: connectionId,
+        providerName: 'plaid' as const,
+        environment: 'sandbox' as const,
+      };
+      const stored = await dependencies.store.loadOwned(scope);
+      if (stored && stored.providerItemStatus !== 'disconnected') {
+        throw new OpenBankingConnectionStateError(
+          'Only a disconnected Plaid Sandbox connection can delete test data.'
+        );
+      }
+
+      const recoveryCleanup = await oauthRecovery.deleteOwnedForConnection({
+        ownerUserId: principal.userId,
+        environment: 'sandbox',
+        connectionId,
+      });
+      const linkSessionsDeleted = await dependencies.linkSessions.deleteOwnedForConnection({
+        ownerUserId: principal.userId,
+        environment: 'sandbox',
+        connectionId,
+        relatedSessionIds: recoveryCleanup.linkSessionIds,
+      });
+      const deleted = stored ? await dependencies.store.deleteOwned(scope) : false;
+      if (stored && !deleted) {
+        throw new OpenBankingConnectionStateError(
+          'Plaid Sandbox provider cleanup did not complete.'
+        );
+      }
+      return {
+        ok: true,
+        connectionId,
+        deleted,
+        recoveryRecordsDeleted: recoveryCleanup.deleted,
+        linkSessionsDeleted,
+      };
     },
   };
 };

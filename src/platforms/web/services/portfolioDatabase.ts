@@ -45,8 +45,12 @@ export interface AccountSnapshotRecord {
   portfolio: unknown;
 }
 
+export class AccountSnapshotConflictError extends Error {
+  constructor() { super('Portfolio changed in another tab. Export your edits or reload the latest saved snapshot.'); this.name = 'AccountSnapshotConflictError'; }
+}
+
 export const accountSnapshotTransaction = async (
-  store: 'portfolios' | 'recovery', userId: string, value?: unknown, onlyIfMissing = false
+  store: 'portfolios' | 'recovery', userId: string, value?: unknown, onlyIfMissing = false, expectedUpdatedAt?: string | null
 ): Promise<AccountSnapshotRecord | undefined> => {
   const db = await openDatabase();
   try {
@@ -82,8 +86,14 @@ export const accountSnapshotTransaction = async (
           }) : { userId, accountId: userId, indexedDbKey: userId }),
           details: { store, operation: 'read' },
         });
+        if (store === 'portfolios' && value !== undefined && !onlyIfMissing && (result?.updatedAt ?? null) !== (expectedUpdatedAt ?? null)) {
+          tx.abort();
+          reject(new AccountSnapshotConflictError());
+          return;
+        }
         if (value !== undefined && (!onlyIfMissing || result === undefined)) {
-          result = { userId, schemaVersion: 1, updatedAt: new Date().toISOString(), portfolio: value };
+          const nextTime = Math.max(Date.now(), Date.parse(result?.updatedAt ?? '') + 1 || 0);
+          result = { userId, schemaVersion: 1, updatedAt: new Date(nextTime).toISOString(), portfolio: value };
           objectStore.put(result);
         }
       };

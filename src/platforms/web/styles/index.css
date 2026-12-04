@@ -6,13 +6,13 @@
   --app-shell-bg:
     radial-gradient(circle at top left, rgba(123, 152, 196, 0.08), transparent 24%),
     radial-gradient(circle at top right, rgba(255, 255, 255, 0.8), transparent 18%),
-    linear-gradient(180deg, #f6f5f2 0%, #f3f3f0 48%, #efefeb 100%);
+    linear-gradient(180deg, #f5f4f1 0%, #efeeeb 100%);
   --app-panel-surface: #ffffff;
   --app-panel-soft: #fbfdff;
   --app-panel-hero: #ffffff;
   --app-panel-inset: #f6f9fc;
   --app-panel-elevated: #ffffff;
-  --app-sidebar-surface: rgba(250, 249, 246, 0.94);
+  --app-sidebar-surface: #142238;
   --app-border: #d7e0ea;
   --app-border-strong: #c8d3e0;
   --app-text-default: #172033;
@@ -213,17 +213,33 @@ html.dark {
     box-shadow: var(--app-sidebar-shadow);
   }
 
+  .app-desktop-sidebar {
+    --app-text-default: #dce5f1;
+    --app-text-strong: #f8fafc;
+    --app-text-muted: #b3c0d1;
+    --app-text-soft: #91a3ba;
+    --app-border: rgba(203, 213, 225, 0.14);
+    --app-nav-active-fg: #ffffff;
+    --app-nav-idle-hover: rgba(255, 255, 255, 0.08);
+    background: #142238;
+    color: #dce5f1;
+  }
+
+  .app-desktop-sidebar .app-nav-active {
+    background: rgba(59, 103, 160, 0.34);
+  }
+
   .dashboard-page-content {
     padding-inline: clamp(1.125rem, 1.6667vw, 2rem);
   }
 
   @media (min-width: 1024px) {
     .app-desktop-sidebar {
-      width: clamp(12.5rem, 11.6667vw, 14rem);
+      width: 15rem;
     }
 
     .app-desktop-main {
-      padding-left: clamp(12.5rem, 11.6667vw, 14rem);
+      padding-left: 15rem;
     }
   }
 
@@ -800,4 +816,194 @@ html.dark body {
 code {
   font-family: source-code-pro, Menlo, Monaco, Consolas, 'Courier New',
     monospace;
+}
+
+/* Property Summary is the first viewport-aware surface; keep these rules scoped. */
+.property-summary-layout {
+  container: property-summary / inline-size;
+  min-width: 0;
+  gap: clamp(0.5rem, 1vh, 0.875rem);
+  gap: clamp(0.5rem, 1dvh, 0.875rem);
+  padding-block: clamp(0.5rem, 1vh, 0.875rem);
+}
+
+.property-summary-heading h2 {
+  font-size: clamp(1.5rem, 3.1vh, 2.2rem);
+  line-height: 1.08;
+}
+
+.property-summary-hero,
+.property-summary-primary,
+.property-summary-secondary {
+  min-width: 0;
+  align-items: start;
+  gap: clamp(0.55rem, 0.9vw, 1rem);
+}
+
+.property-summary-gallery-frame {
+  display: flex;
+  height: clamp(17rem, 42vh, 24.375rem);
+  height: clamp(17rem, 42dvh, 24.375rem);
+  max-height: 400px;
+  min-width: 0;
+  flex-direction: column;
+  gap: clamp(0.4rem, 0.8dvh, 0.6rem);
+}
+
+.property-summary-gallery-frame > div:first-child {
+  min-height: 0;
+  flex: 1 1 auto;
+}
+
+.property-summary-gallery-frame img {
+  max-width: 100%;
+  object-fit: cover;
+}
+
+.property-summary-financials {
+  container: property-summary-financials / inline-size;
+  min-width: 0;
+}
+
+.property-summary-kpis > div {
+  min-width: 0;
+  padding: clamp(0.55rem, 0.8vw, 0.875rem);
+}
+
+.property-summary-rent-details > div {
+  max-height: min(24rem, 34vh);
+  max-height: min(24rem, 34dvh);
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+
+@container property-summary (min-width: 64rem) {
+  .property-summary-hero {
+    grid-template-columns: minmax(0, 1.22fr) minmax(0, 1fr);
+  }
+
+  .property-summary-primary {
+    grid-template-columns: minmax(0, 1.35fr) minmax(18rem, 0.9fr);
+  }
+}
+
+@container property-summary (min-width: 84rem) {
+  .property-summary-secondary {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+@container property-summary-financials (max-width: 28rem) {
+  .property-summary-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-height: 52rem) {
+  .property-summary-layout {
+    gap: 0.5rem;
+    padding-block: 0.45rem;
+  }
+
+  .property-summary-heading h2 {
+    font-size: clamp(1.5rem, 3vh, 1.9rem);
+  }
+
+  .property-summary-gallery-frame {
+    height: clamp(17rem, 40vh, 22rem);
+    height: clamp(17rem, 40dvh, 22rem);
+  }
+
+  .property-summary-primary,
+  .property-summary-secondary {
+    gap: 0.5rem;
+  }
+
+  .property-summary-primary > div,
+  .property-summary-secondary > div {
+    padding: 0.75rem;
+  }
+
+  .property-summary-rent-details > div {
+    max-height: min(18rem, 25vh);
+    max-height: min(18rem, 25dvh);
+  }
+}
+
+@media (max-height: 46rem) {
+  .property-summary-gallery-frame {
+    height: clamp(16rem, 34vh, 19rem);
+    height: clamp(16rem, 34dvh, 19rem);
+  }
+
+  .property-summary-kpis > div {
+    padding: 0.5rem;
+  }
+
+  .property-summary-financials {
+    padding: 0.75rem;
+  }
+
+  .property-summary-rent-details > div {
+    max-height: min(14rem, 20vh);
+    max-height: min(14rem, 20dvh);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .property-summary-layout,
+  .property-summary-layout * {
+    scroll-behavior: auto;
+  }
+}
+
+/* Compact viewport-aware property finances dashboard. */
+.property-finances-layout {
+  container: property-finances / inline-size;
+  display: grid;
+  grid-template-rows: auto;
+  gap: clamp(0.45rem, 0.8dvh, 0.75rem);
+  min-width: 0;
+  min-height: 0;
+  height: auto;
+  align-content: start;
+  background: #efeeeb;
+  color: #142238;
+}
+.property-finances-layout .finance-positive-value { color: #15803D; }
+.property-finances-layout [class~="text-[12px]"],
+.property-finances-layout [class~="text-xs"] { font-size: 0.875rem; }
+.property-finances-kpis { min-height: 0; }
+.property-finances-card {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  border: 1px solid rgba(226,232,240,.75);
+  border-radius: clamp(0.75rem, 1.1vw, 1.15rem);
+  background: #fff;
+  box-shadow: 0 5px 16px -13px rgba(20,34,56,.28);
+}
+.property-finances-row { min-height: 0; }
+.property-finances-primary { grid-template-columns: minmax(0, 1.5fr) minmax(17rem, 1fr); }
+.property-finances-secondary { grid-template-columns: minmax(0, .82fr) minmax(0, 1fr); }
+.property-finances-costs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.property-finances-chart-grid { grid-template-columns: minmax(140px, .82fr) minmax(0, 1.18fr); }
+.property-finances-donut { max-width: clamp(12rem, 28dvh, 18rem); }
+@container property-finances (max-width: 60rem) {
+  .property-finances-layout { height: auto; min-height: 0; }
+  .property-finances-primary, .property-finances-secondary, .property-finances-costs { grid-template-columns: minmax(0, 1fr); }
+}
+@container property-finances (max-width: 42rem) {
+  .property-finances-chart-grid { grid-template-columns: minmax(0, 1fr); }
+  .property-finances-chart-grid > div:first-child { max-width: 200px; }
+}
+@media (max-height: 56rem) and (min-width: 68.01rem) {
+  .property-finances-layout { gap: .45rem; }
+  .property-finances-card { padding: clamp(.55rem, .8dvh, .75rem); }
+}
+@media (max-height: 46rem) {
+  .property-finances-layout { gap: .4rem; }
+  .property-finances-donut { max-width: 14rem; }
 }

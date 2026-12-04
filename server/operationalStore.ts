@@ -88,6 +88,11 @@ export interface OAuthRecoveryStore {
     ownerUserId: string;
     environment: PlaidEnvironment;
   }): Promise<OAuthRecoveryRecord[]>;
+  deleteOwnedForConnection(input: {
+    ownerUserId: string;
+    environment: PlaidEnvironment;
+    connectionId: string;
+  }): Promise<{ deleted: number; linkSessionIds: string[] }>;
 }
 
 export interface OperationalStores {
@@ -199,6 +204,19 @@ export const createMemoryOAuthRecoveryStore = (): OAuthRecoveryStore => {
         record.ownerUserId === input.ownerUserId && record.environment === input.environment
       ).map((record) => ({ ...record }));
     },
+    async deleteOwnedForConnection(input) {
+      const matches = [...records.values()].filter((record) =>
+        record.ownerUserId === input.ownerUserId &&
+        record.environment === input.environment &&
+        (record.connectionId === input.connectionId ||
+          record.completedConnectionId === input.connectionId)
+      );
+      for (const record of matches) records.delete(record.id);
+      return {
+        deleted: matches.length,
+        linkSessionIds: matches.map((record) => record.linkSessionId),
+      };
+    },
   };
 };
 
@@ -299,6 +317,23 @@ export const createFileOAuthRecoveryStore = (filePathInput: string): OAuthRecove
       return readRecords().filter((record) =>
         record.ownerUserId === input.ownerUserId && record.environment === input.environment
       );
+    },
+    async deleteOwnedForConnection(input) {
+      const records = readRecords();
+      const matches = records.filter((record) =>
+        record.ownerUserId === input.ownerUserId &&
+        record.environment === input.environment &&
+        (record.connectionId === input.connectionId ||
+          record.completedConnectionId === input.connectionId)
+      );
+      if (matches.length > 0) {
+        const matchIds = new Set(matches.map((record) => record.id));
+        writeRecords(records.filter((record) => !matchIds.has(record.id)));
+      }
+      return {
+        deleted: matches.length,
+        linkSessionIds: matches.map((record) => record.linkSessionId),
+      };
     },
   };
 };

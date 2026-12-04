@@ -5,6 +5,7 @@ import type {
   BankConnection,
   BankTransaction,
   BankTransactionReconciliation,
+  BankTransactionClassificationRule,
   BankTransactionSyncState,
   InvestmentReport,
   InvestmentReportTemplate,
@@ -105,6 +106,7 @@ type AppPageRendererProps = {
   effectiveBankConnections: BankConnection[];
   effectiveBankTransactions: BankTransaction[];
   effectiveBankTransactionReconciliations: BankTransactionReconciliation[];
+  effectiveBankTransactionRules?: BankTransactionClassificationRule[];
   effectiveBankTransactionSyncStates: BankTransactionSyncState[];
   effectiveInvestmentAccounts: InvestmentAccount[];
   effectiveOpportunities: Opportunity[];
@@ -138,6 +140,7 @@ type AppPageRendererProps = {
   onUpdateCashAccounts: (accounts: CashAccount[]) => void;
   onUpdateBankConnections: (connections: BankConnection[]) => void;
   onUpdateBankTransactions: (transactions: BankTransaction[]) => void;
+  onUpdateBankTransactionRules?: (rules: BankTransactionClassificationRule[]) => void;
   onUpdateBankTransactionReconciliations: (reconciliations: BankTransactionReconciliation[]) => void;
   onUpdateBankTransactionSyncStates: (states: BankTransactionSyncState[]) => void;
   onUpdateInvestmentAccounts: (accounts: InvestmentAccount[]) => void;
@@ -210,6 +213,7 @@ const DashboardBranch = (props: AppPageRendererProps) => {
           onOpenRentCollection={props.onOpenRentCollection}
           expenseObligations={props.effectiveExpenseObligations}
           expensePayments={props.effectiveExpensePayments}
+          expenseRules={props.effectivePropertyExpenseRules}
           onOpenExpenses={props.onOpenExpenses}
         />
       </SectionCrashBoundary>
@@ -252,6 +256,8 @@ export const AppPageRenderer = (props: AppPageRendererProps) => {
           bankConnections={props.effectiveBankConnections}
           bankTransactions={props.effectiveBankTransactions}
           bankTransactionReconciliations={props.effectiveBankTransactionReconciliations}
+          bankTransactionRules={props.effectiveBankTransactionRules}
+          onUpdateBankTransactionRules={props.onUpdateBankTransactionRules}
           bankTransactionSyncStates={props.effectiveBankTransactionSyncStates}
           properties={props.syncedProperties}
           rentReceivables={props.effectiveRentReceivables}
@@ -275,6 +281,19 @@ export const AppPageRenderer = (props: AppPageRendererProps) => {
             properties={props.syncedProperties}
             receivables={props.effectiveRentReceivables}
             payments={props.effectiveRentPayments}
+            bankTransactions={props.effectiveBankTransactions}
+            bankReconciliations={props.effectiveBankTransactionReconciliations}
+            bankReconciliationContext={{
+              properties: props.syncedProperties,
+              rentReceivables: props.effectiveRentReceivables,
+              rentPayments: props.effectiveRentPayments,
+              propertyExpenseRules: props.effectivePropertyExpenseRules,
+              expenseObligations: props.effectiveExpenseObligations,
+              expensePayments: props.effectiveExpensePayments,
+              cashAccounts: props.effectiveCashAccounts,
+              bankTransactions: props.effectiveBankTransactions,
+              bankTransactionRules: props.effectiveBankTransactionRules,
+            }}
             onUpdate={props.onUpdateRentCollection}
             onOpenProperties={props.onOpenProperties}
           />

@@ -3,6 +3,9 @@ import type {
   BankReconciliationTargetType,
   BankTransaction,
   BankTransactionReconciliation,
+  BankTransactionClassificationRule,
+  BankTransactionCategory,
+  BankTransactionLearningChoice,
   CashAccount,
   ExpenseObligation,
   ExpensePayment,
@@ -22,6 +25,10 @@ import {
   getExpenseHistoricalPatternEvidence,
   getRentHistoricalPatternEvidence,
   type HistoricalPatternEvidence,
+  matchBankTransactionRules,
+  createBankTransactionRule,
+  type BankTransactionRuleSuggestion,
+  BANK_TRANSACTION_CATEGORIES,
 } from './bankTransactionPatterns';
 import type { BankTransactionLifecycleEvent } from './bankTransactions';
 
@@ -39,6 +46,7 @@ export type BankReconciliationReason =
   | 'recurring-obligation'
   | 'previously-confirmed-payer'
   | 'previously-confirmed-merchant'
+  | 'previously-confirmed-mandate'
   | 'previously-confirmed-description'
   | 'repeated-confirmed-property-category'
   | 'unique-eligible-obligation';
@@ -65,7 +73,126 @@ export interface BankReconciliationView {
   status: BankReconciliationStatus;
   suggestion: BankReconciliationSuggestion | null;
   reconciliation: BankTransactionReconciliation | null;
+  duplicateCandidates?: BankTransaction[];
+  learningSuggestion?: BankTransactionRuleSuggestion | null;
+  conflictingRuleIds?: string[];
 }
+
+const statementSource = (transaction: BankTransaction) => transaction.providerName === 'other' &&
+  transaction.connectionId.startsWith('statement:');
+
+const getExplicitRentPeriods = (transaction: BankTransaction): string[] => {
+  const text = `${transaction.description} ${transaction.providerMetadata?.reference ?? ''}`.toLowerCase();
+  const periods = new Set<string>();
+  const rentTerms = /\b(?:rent|rental|alquiler|renta|renda|arrendamento|loyer)\b/;
+  for (const match of text.matchAll(/\b(20\d{2})[-/.](0?[1-9]|1[0-2])\b/g)) {
+    const index = match.index ?? 0;
+    if (/^[-/.]\d{1,2}\b/.test(text.slice(index + match[0].length)) ||
+      !rentTerms.test(text.slice(Math.max(0, index - 25), index + match[0].length + 25))) continue;
+    periods.add(`${match[1]}-${match[2].padStart(2, '0')}`);
+  }
+  for (const match of text.matchAll(/\b(0?[1-9]|1[0-2])[-/.](20\d{2})\b/g)) {
+    const index = match.index ?? 0;
+    if (rentTerms.test(text.slice(Math.max(0, index - 25), index + match[0].length + 25)))
+      periods.add(`${match[2]}-${match[1].padStart(2, '0')}`);
+  }
+  const months: Record<string, number> = { january: 1, enero: 1, janeiro: 1, february: 2, febrero: 2, fevereiro: 2,
+    march: 3, marzo: 3, marco: 3, april: 4, abril: 4, maio: 5, may: 5, mayo: 5, june: 6, junio: 6, junho: 6,
+    july: 7, julio: 7, julho: 7, august: 8, agosto: 8, setembro: 9, september: 9, septiembre: 9,
+    october: 10, octubre: 10, outubro: 10, november: 11, noviembre: 11, novembro: 11,
+    december: 12, diciembre: 12, dezembro: 12 };
+  const normalized = text.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  for (const match of normalized.matchAll(/\b([a-z]+)\s+(20\d{2})\b/g)) {
+    const index = match.index ?? 0;
+    if (months[match[1]] && rentTerms.test(normalized.slice(Math.max(0, index - 25), index + match[0].length + 25)))
+      periods.add(`${match[2]}-${String(months[match[1]]).padStart(2, '0')}`);
+  }
+  const transactionYear = transaction.bookingDate.slice(0, 4);
+  for (const match of normalized.matchAll(/\b([a-z]+)\b/g)) {
+    const index = match.index ?? 0;
+    const context = normalized.slice(Math.max(0, index - 25), index + match[0].length + 25);
+    const rentLabelBeforeMonth = rentTerms.test(normalized.slice(Math.max(0, index - 25), index));
+    if (months[match[1]] && rentLabelBeforeMonth && !/\b20\d{2}\b/.test(context))
+      periods.add(`${transactionYear}-${String(months[match[1]]).padStart(2, '0')}`);
+  }
+  return [...periods];
+};
+export const getExplicitRentPeriod = (transaction: BankTransaction): string | null => {
+  const periods = getExplicitRentPeriods(transaction);
+  return periods.length === 1 ? periods[0] : null;
+};
+
+/** Conservative cross-source candidate matching; exact amount/date/currency are mandatory. */
+export const findBankTransactionDuplicateCandidates = (
+  transaction: BankTransaction, transactions: BankTransaction[], reconciliations: BankTransactionReconciliation[] = []
+) => {
+  const source = statementSource(transaction);
+  if (!source && transaction.providerName === 'other') return [];
+  const normalize = (value: string | null | undefined) => (value ?? '').normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  const references = (item: BankTransaction) => {
+    const values = Object.entries(item.providerMetadata ?? {})
+      .filter(([key, value]) => /invoice|reference|ref|remittance|mandate/i.test(key) && value != null)
+      .map(([, value]) => normalize(String(value))).filter(Boolean);
+    const invoice = (item.description.match(/\b(?:invoice|factura|inv)\s*[:#-]?\s*[a-z0-9-]+/ig) ?? []).map(normalize);
+    return [...new Set([...values, ...invoice])];
+  };
+  const decided = reconciliations.filter((item) => item.duplicateResolution && item.duplicateResolution.status !== 'rejected');
+  return transactions.filter((candidate) => {
+    const dateDistance = Math.abs(Date.parse(`${candidate.bookingDate}T00:00:00Z`) - Date.parse(`${transaction.bookingDate}T00:00:00Z`)) / 86_400_000;
+    if (candidate.id === transaction.id || (!source && !statementSource(candidate)) ||
+      candidate.amount !== transaction.amount || candidate.currency !== transaction.currency ||
+      !Number.isFinite(dateDistance) || dateDistance > 3 || candidate.pending || transaction.pending) return false;
+    const leftPeriod = getExplicitRentPeriod(transaction), rightPeriod = getExplicitRentPeriod(candidate);
+    if (leftPeriod && rightPeriod && leftPeriod !== rightPeriod) return false;
+    const leftRefs = references(transaction), rightRefs = references(candidate);
+    if (leftRefs.length && rightRefs.length && !leftRefs.some(ref => rightRefs.includes(ref))) return false;
+    const leftAccounts = [...(transaction.description.match(/\b[A-Z]{2}\d{2}(?:\s*\d){10,30}\b/gi) ?? []),
+      ...Object.entries(transaction.providerMetadata ?? {}).filter(([key, value]) => /destination.?account|counterparty.?account/i.test(key) && value != null).map(([, value]) => String(value))].map(normalize);
+    const rightAccounts = [...(candidate.description.match(/\b[A-Z]{2}\d{2}(?:\s*\d){10,30}\b/gi) ?? []),
+      ...Object.entries(candidate.providerMetadata ?? {}).filter(([key, value]) => /destination.?account|counterparty.?account/i.test(key) && value != null).map(([, value]) => String(value))].map(normalize);
+    if (leftAccounts.length && rightAccounts.length && !leftAccounts.some(value => rightAccounts.includes(value))) return false;
+    const destinationBank = (item: BankTransaction) => {
+      const metadata = Object.entries(item.providerMetadata ?? {})
+        .find(([key]) => /destination.?bank|creditor.?bank|beneficiary.?bank/i.test(key))?.[1];
+      const description = item.description.match(/(?:destination bank|beneficiary bank|banco destino|banco beneficiario|banco receptor)\s*[:\-]?\s*([^,;|]+)/i)?.[1];
+      return normalize(String(metadata ?? description ?? ''));
+    };
+    const leftBank = destinationBank(transaction), rightBank = destinationBank(candidate);
+    if (leftBank && rightBank && leftBank !== rightBank) return false;
+    const leftText = normalize(transaction.counterparty) || normalize(transaction.description);
+    const rightText = normalize(candidate.counterparty) || normalize(candidate.description);
+    const leftTokens = new Set(leftText.split(' ').filter(word => word.length > 2));
+    const rightTokens = new Set(rightText.split(' ').filter(word => word.length > 2));
+    const evidenceMatch = leftText === rightText || [...leftTokens].some(word => rightTokens.has(word)) ||
+      (leftRefs.length > 0 && rightRefs.some(ref => leftRefs.includes(ref)));
+    if (!evidenceMatch) return false;
+    const priorPair = reconciliations.find((item) => item.bankTransactionId === transaction.id && item.duplicateResolution?.transactionId === candidate.id);
+    if (priorPair?.duplicateResolution?.status === 'rejected' || priorPair?.duplicateResolution?.status === 'confirmed') return false;
+    const prior = decided.find((item) => item.bankTransactionId === transaction.id && item.duplicateResolution?.transactionId === candidate.id);
+    return !prior || prior.duplicateResolution?.status === 'conflict';
+  });
+};
+
+export const resolveBankTransactionDuplicate = (args: {
+  transactionId: string; candidateId: string; confirmed: boolean; transactions: BankTransaction[];
+  reconciliations: BankTransactionReconciliation[]; timestamp?: string;
+}) => {
+  const existing = args.reconciliations.filter((item) => item.bankTransactionId === args.transactionId || item.bankTransactionId === args.candidateId);
+  const decided = existing.filter((item) => ['matched', 'ignored'].includes(item.status) || item.expenseCategory);
+  const conflict = args.confirmed && decided.length > 1;
+  const status = conflict ? 'conflict' : args.confirmed ? 'confirmed' : 'rejected';
+  const canonicalId = decided.length === 1 ? decided[0].bankTransactionId :
+    [args.transactionId, args.candidateId].sort((a, b) => a.localeCompare(b))[0];
+  const timestamp = args.timestamp ?? new Date().toISOString();
+  return [args.transactionId, args.candidateId].map((id) => {
+    const prev = args.reconciliations.find((item) => item.bankTransactionId === id);
+    return { ...prev, bankTransactionId: id, status: prev?.status ?? 'unmatched',
+      duplicateResolution: { transactionId: id === args.transactionId ? args.candidateId : args.transactionId,
+        canonicalTransactionId: canonicalId, status },
+      createdAt: prev?.createdAt ?? timestamp, updatedAt: timestamp } as BankTransactionReconciliation;
+  }).reduce((all, next) => [...all.filter((item) => item.bankTransactionId !== next.bankTransactionId), next], args.reconciliations);
+};
 
 export interface BankReconciliationContext {
   properties: Property[];
@@ -76,6 +203,7 @@ export interface BankReconciliationContext {
   propertyExpenseRules?: PropertyExpenseRule[];
   cashAccounts?: CashAccount[];
   bankTransactions?: BankTransaction[];
+  bankTransactionRules?: BankTransactionClassificationRule[];
   today?: Date;
 }
 
@@ -170,7 +298,8 @@ const findReceivableLease = (property: Property, receivable: RentReceivable): Le
 const isRentCandidateEligible = (
   property: Property | undefined,
   receivable: RentReceivable,
-  transaction: BankTransaction
+  transaction: BankTransaction,
+  allowBeforeTrackingStart = false
 ) => {
   if (!property) return false;
   const lease = findReceivableLease(property, receivable);
@@ -179,11 +308,10 @@ const isRentCandidateEligible = (
   if (!lease) return true;
   if (!lease.active) return false;
   if (transaction.bookingDate < lease.startDate) return false;
-  if (lease.endDate && transaction.bookingDate > lease.endDate) return false;
   if (receivable.dueDate < lease.startDate) return false;
   if (lease.endDate && receivable.dueDate > lease.endDate) return false;
   const trackingPeriod = lease.rentTrackingStartDate?.slice(0, 7);
-  return !trackingPeriod || receivable.period >= trackingPeriod;
+  return allowBeforeTrackingStart || !trackingPeriod || receivable.period >= trackingPeriod;
 };
 
 const isExpenseRuleEligible = (
@@ -233,6 +361,9 @@ const getHistoricalReasons = (
   evidence: HistoricalPatternEvidence | null,
   actor: 'payer' | 'merchant'
 ): BankReconciliationReason[] => evidence ? [
+  ...(evidence.fingerprintTypes.includes('mandate')
+    ? ['previously-confirmed-mandate' as const]
+    : []),
   ...(evidence.fingerprintTypes.includes('counterparty')
     ? [actor === 'payer' ? 'previously-confirmed-payer' as const : 'previously-confirmed-merchant' as const]
     : []),
@@ -275,7 +406,11 @@ export const suggestBankTransactionMatch = (
     transaction.amount === 0 ||
     (transaction.lifecycleStatus && transaction.lifecycleStatus !== 'active')
   ) return null;
+  const ruleMatch = matchBankTransactionRules(transaction, context.bankTransactionRules ?? []);
+  if (ruleMatch.conflictingRuleIds.length || ruleMatch.suggestion?.action === 'ignore') return null;
   const amount = Math.abs(transaction.amount);
+  if (transaction.amount > 0 && getExplicitRentPeriods(transaction).length > 1) return null;
+  const explicitRentPeriod = transaction.amount > 0 ? getExplicitRentPeriod(transaction) : null;
   const propertyContextId = getPropertyContextId(transaction);
   const propertiesById = new Map(context.properties.map((property) => [property.id, property]));
   const linkedPaymentIds = new Set(
@@ -295,7 +430,7 @@ export const suggestBankTransactionMatch = (
         receivable.currency !== transaction.currency ||
         !isRentCandidateEligible(property, receivable, transaction) ||
         (propertyContextId && receivable.propertyId !== propertyContextId) ||
-        dateDistance > MAX_DATE_DISTANCE_DAYS
+        (explicitRentPeriod ? receivable.period !== explicitRentPeriod : dateDistance > MAX_DATE_DISTANCE_DAYS)
       ) return [];
       return context.rentPayments.flatMap((payment) => {
         const allocation = payment.allocations[0];
@@ -336,6 +471,12 @@ export const suggestBankTransactionMatch = (
     });
     if (manualPaymentCandidates.length > 1) return null;
     if (manualPaymentCandidates.length === 1) return manualPaymentCandidates[0];
+    // An existing manual receipt with the same bank evidence may still need a
+    // period allocation. Do not post a second receipt while that is unresolved.
+    if (context.rentPayments.some(payment => payment.source === 'manual' && !linkedPaymentIds.has(payment.id) &&
+      payment.currency === transaction.currency && Math.abs(payment.amount - amount) <= 0.01 &&
+      daysBetween(payment.receivedDate, transaction.bookingDate) <= MAX_DATE_DISTANCE_DAYS &&
+      (!propertyContextId || payment.propertyId === propertyContextId))) return null;
 
     const candidates = receivableViews.flatMap<Candidate>((receivable) => {
       const property = propertiesById.get(receivable.propertyId);
@@ -349,7 +490,7 @@ export const suggestBankTransactionMatch = (
       ) return [];
       const amountMatch = getAmountReason(amount, receivable.outstandingAmount);
       const dateDistance = daysBetween(transaction.bookingDate, receivable.dueDate);
-      if (!amountMatch || dateDistance > MAX_DATE_DISTANCE_DAYS) return [];
+      if (!amountMatch || (explicitRentPeriod ? receivable.period !== explicitRentPeriod : dateDistance > MAX_DATE_DISTANCE_DAYS)) return [];
       const propertyTextMatch = Boolean(property && hasPropertyTextMatch(transaction, property));
       const descriptionMatch = hasRentDescriptionEvidence(transaction, lease);
       const historicalEvidence = lease ? getRentHistoricalPatternEvidence(
@@ -366,6 +507,7 @@ export const suggestBankTransactionMatch = (
         !propertyContextId &&
         !historicalEvidence
       ) return [];
+      if (explicitRentPeriod && !descriptionMatch && !propertyTextMatch && !propertyContextId && !historicalEvidence) return [];
       return [{
         amountReason: amountMatch.reason,
         hasPropertyTextMatch: propertyTextMatch,
@@ -559,6 +701,50 @@ export const getBankReconciliationView = (
   context: BankReconciliationContext
 ): BankReconciliationView => {
   const reconciliation = reconciliations.find((item) => item.bankTransactionId === transaction.id) ?? null;
+  if (reconciliation?.duplicateResolution?.status === 'confirmed') {
+    if (reconciliation.duplicateResolution.canonicalTransactionId !== transaction.id) {
+      return { status: 'duplicate', suggestion: null, reconciliation };
+    }
+  }
+  if (reconciliation?.duplicateResolution?.status === 'conflict') {
+    return { status: 'duplicate-review', suggestion: null, reconciliation };
+  }
+  const duplicateCandidates = findBankTransactionDuplicateCandidates(transaction, context.bankTransactions ?? [], reconciliations);
+  if (duplicateCandidates.length) return { status: 'duplicate-review', suggestion: null, reconciliation, duplicateCandidates };
+  if (reconciliation?.status === 'matched') {
+    const target = reconciliation.targetType === 'rent-receivable'
+      ? deriveBankReconciliationTargets(context).rentReceivables.find((item) => item.id === reconciliation.targetId)
+      : reconciliation.targetType === 'expense-obligation'
+        ? deriveBankReconciliationTargets(context).expenseObligations.find((item) => item.id === reconciliation.targetId)
+        : undefined;
+    const propertyId = target?.propertyId;
+    const payment = reconciliation.paymentId && reconciliation.targetType === 'rent-receivable'
+      ? context.rentPayments.find((item) => item.id === reconciliation.paymentId)
+      : reconciliation.paymentId && reconciliation.targetType === 'expense-obligation'
+        ? context.expensePayments.find((item) => item.id === reconciliation.paymentId)
+        : undefined;
+    const validDirection = reconciliation.targetType === 'rent-receivable'
+      ? transaction.amount > 0
+      : reconciliation.targetType === 'expense-obligation' && transaction.amount < 0;
+    const validLink = reconciliation.paymentLinkType === 'created-bank-sync'
+      ? Boolean(payment && payment.source === 'bank_sync')
+      : reconciliation.paymentLinkType === 'linked-manual'
+        ? Boolean(payment && payment.source === 'manual')
+        : false;
+    const validPayment = payment && Math.abs(transaction.amount) === payment.amount &&
+      transaction.currency === payment.currency && payment.propertyId === propertyId;
+    const validAllocation = payment && payment.allocations.length === 1 &&
+      Math.abs(payment.allocations[0].amount - Math.abs(transaction.amount)) <= 0.01 &&
+      (reconciliation.targetType === 'rent-receivable'
+        ? 'receivableId' in payment.allocations[0] && payment.allocations[0].receivableId === target?.id
+        : reconciliation.targetType === 'expense-obligation' &&
+          'obligationId' in payment.allocations[0] && payment.allocations[0].obligationId === target?.id);
+    if (!target || !propertyId || !context.properties.some((item) => item.id === propertyId) ||
+      !validDirection || !validLink || !validPayment || !validAllocation || transaction.pending ||
+      (transaction.lifecycleStatus && transaction.lifecycleStatus !== 'active')) {
+      return { status: 'unmatched', suggestion: null, reconciliation: null };
+    }
+  }
   if (
     reconciliation?.status === 'matched' ||
     reconciliation?.status === 'ignored' ||
@@ -573,6 +759,19 @@ export const getBankReconciliationView = (
   if (transaction.lifecycleStatus === 'reversal') {
     return { status: 'reversed', suggestion: null, reconciliation };
   }
+  if (reconciliation?.auditHistory?.slice(-1)[0]?.action === 'reverse') {
+    return { status: 'unmatched', suggestion: null, reconciliation };
+  }
+  if (reconciliation?.classification) return { status: 'unmatched', suggestion: null, reconciliation };
+  const learned = matchBankTransactionRules(transaction, context.bankTransactionRules ?? []);
+  if (learned.conflictingRuleIds.length) return { status: 'unmatched', suggestion: null, reconciliation, conflictingRuleIds: learned.conflictingRuleIds };
+  const account = context.cashAccounts?.find(item => item.id === transaction.cashAccountId);
+  const eligible = !context.cashAccounts || Boolean(account && isCashAccountIncludedInPortfolio(account));
+  const learningSuggestion = eligible && learned.suggestion && (learned.suggestion.action === 'ignore' ||
+    context.properties.some(item => item.id === learned.suggestion?.propertyId)) ? learned.suggestion : null;
+  if (learningSuggestion?.action === 'ignore' && learningSuggestion.permanentIgnore) return { status: 'ignored', suggestion: null, reconciliation, learningSuggestion };
+  // A saved classification remains a review suggestion; it never posts payments.
+  if (learningSuggestion) return { status: 'suggested', suggestion: null, reconciliation, learningSuggestion };
   const suggestion = suggestBankTransactionMatch(transaction, context, reconciliations);
   return {
     status: suggestion ? 'suggested' : 'unmatched',
@@ -588,6 +787,8 @@ const upsertReconciliation = (
 ) => {
   const existing = reconciliations.find((item) => item.bankTransactionId === next.bankTransactionId);
   const value: BankTransactionReconciliation = {
+    ...(existing?.auditHistory ? { auditHistory: existing.auditHistory } : {}),
+    ...(existing?.duplicateResolution ? { duplicateResolution: existing.duplicateResolution } : {}),
     ...next,
     createdAt: existing?.createdAt ?? timestamp,
     updatedAt: timestamp,
@@ -605,9 +806,11 @@ export const confirmBankTransactionMatch = (args: {
   reconciliations: BankTransactionReconciliation[];
   context: BankReconciliationContext;
   timestamp?: string;
+  manualPeriodSelection?: boolean;
 }) => {
   const existing = args.reconciliations.find((item) => item.bankTransactionId === args.transaction.id);
   if (existing?.status === 'matched') {
+    if (getBankReconciliationView(args.transaction, args.reconciliations, args.context).status !== 'matched') return null;
     return {
       reconciliations: args.reconciliations,
       rentReceivables: args.context.rentReceivables,
@@ -616,7 +819,44 @@ export const confirmBankTransactionMatch = (args: {
       expensePayments: args.context.expensePayments,
     };
   }
-  const suggestion = suggestBankTransactionMatch(args.transaction, args.context, args.reconciliations);
+  if (existing && ['ignored', 'removed', 'reversed'].includes(existing.status)) return null;
+  const rules = matchBankTransactionRules(args.transaction, args.context.bankTransactionRules ?? []);
+  if (rules.conflictingRuleIds.length || rules.suggestion?.action === 'ignore') return null;
+  if (findBankTransactionDuplicateCandidates(args.transaction, args.context.bankTransactions ?? [], args.reconciliations).length ||
+    existing?.duplicateResolution?.status === 'confirmed' || existing?.duplicateResolution?.status === 'conflict') return null;
+  let suggestion = suggestBankTransactionMatch(args.transaction, args.context, args.reconciliations);
+  if (args.manualPeriodSelection && args.targetType === 'rent-receivable') {
+    const cashAccount = args.context.cashAccounts?.find(item => item.id === args.transaction.cashAccountId);
+    const target = deriveBankReconciliationTargets(args.context, { includeHistoricalLeasePeriods: true }).rentReceivableViews.find(item => item.id === args.targetId);
+    const property = args.context.properties.find(item => item.id === target?.propertyId);
+    const explicitPeriod = getExplicitRentPeriod(args.transaction);
+    if (!target || !property || args.transaction.amount <= 0 || args.transaction.pending ||
+      getExplicitRentPeriods(args.transaction).length > 1 ||
+      (args.transaction.lifecycleStatus && args.transaction.lifecycleStatus !== 'active') ||
+      (args.context.cashAccounts && (!cashAccount || !isCashAccountIncludedInPortfolio(cashAccount))) ||
+      target.currency !== args.transaction.currency || !isRentCandidateEligible(property, target, args.transaction, true) ||
+      (explicitPeriod && explicitPeriod !== target.period) ||
+      (getPropertyContextId(args.transaction) && getPropertyContextId(args.transaction) !== target.propertyId)) return null;
+    const linkedIds = new Set(args.reconciliations.filter(item => item.status === 'matched').map(item => item.paymentId));
+    const manualLinks = args.context.rentPayments.filter(payment => payment.source === 'manual' &&
+      !linkedIds.has(payment.id) && payment.propertyId === target.propertyId && payment.leaseId === target.leaseId &&
+      payment.currency === target.currency && payment.allocations.length === 1 &&
+      payment.allocations[0].receivableId === target.id &&
+      Math.abs(payment.amount - args.transaction.amount) <= 0.01 &&
+      Math.abs(payment.allocations[0].amount - args.transaction.amount) <= 0.01 &&
+      daysBetween(payment.receivedDate, args.transaction.bookingDate) <= MAX_DATE_DISTANCE_DAYS);
+    if (manualLinks.length > 1 || (!manualLinks.length && target.outstandingAmount + 0.01 < args.transaction.amount) ||
+      (!manualLinks.length && args.context.rentPayments.some(payment => payment.source === 'manual' &&
+        !linkedIds.has(payment.id) && payment.propertyId === target.propertyId &&
+        payment.currency === target.currency && Math.abs(payment.amount - args.transaction.amount) <= 0.01 &&
+        daysBetween(payment.receivedDate, args.transaction.bookingDate) <= MAX_DATE_DISTANCE_DAYS))) return null;
+    suggestion = { targetType: 'rent-receivable', targetId: target.id, propertyId: target.propertyId,
+      propertyName: property.name, targetLabel: target.period, period: target.period, dueDate: target.dueDate,
+      expectedAmount: target.expectedAmount, outstandingAmount: target.outstandingAmount,
+      transactionAmount: args.transaction.amount, dateDistanceDays: daysBetween(args.transaction.bookingDate, target.dueDate),
+      currency: target.currency, existingPaymentId: manualLinks[0]?.id,
+      reasons: ['same-currency', ...(manualLinks.length ? ['existing-manual-payment' as const] : [])] };
+  }
   if (!suggestion || suggestion.targetType !== args.targetType || suggestion.targetId !== args.targetId) {
     return null;
   }
@@ -635,11 +875,16 @@ export const confirmBankTransactionMatch = (args: {
 
   const timestamp = args.timestamp ?? new Date().toISOString();
   const paymentId = suggestion.existingPaymentId ?? `bank-payment:${encodeURIComponent(args.transaction.id)}`;
+  if (!suggestion.existingPaymentId &&
+    (args.context.rentPayments.some(payment => payment.id === paymentId) ||
+      args.context.expensePayments.some(payment => payment.id === paymentId))) return null;
   let rentPayments = args.context.rentPayments;
   let expensePayments = args.context.expensePayments;
   let rentReceivables = args.context.rentReceivables;
   let expenseObligations = args.context.expenseObligations;
-  const targets = deriveBankReconciliationTargets(args.context);
+  const targets = deriveBankReconciliationTargets(args.context, {
+    includeHistoricalLeasePeriods: args.manualPeriodSelection && args.targetType === 'rent-receivable',
+  });
 
   if (suggestion.targetType === 'rent-receivable') {
     const receivable = targets.rentReceivables.find((item) => item.id === suggestion.targetId);
@@ -719,7 +964,9 @@ export const categorizeBankTransaction = (args: {
   if (!property || transaction.amount >= 0 || transaction.pending ||
     (transaction.lifecycleStatus && transaction.lifecycleStatus !== 'active') ||
     (context.cashAccounts && (!account || !isCashAccountIncludedInPortfolio(account))) ||
-    existing?.status === 'ignored' || existing?.status === 'removed' || existing?.status === 'reversed') return null;
+    existing?.status === 'ignored' || existing?.status === 'removed' || existing?.status === 'reversed' ||
+    existing?.duplicateResolution?.status === 'confirmed' || existing?.duplicateResolution?.status === 'conflict' ||
+    findBankTransactionDuplicateCandidates(transaction, context.bankTransactions ?? [], args.reconciliations).length) return null;
   const previousObligation = existing?.targetType === 'expense-obligation'
     ? context.expenseObligations.find((item) => item.id === existing.targetId) : undefined;
   if (existing?.status === 'matched' && previousObligation?.propertyId === args.propertyId &&
@@ -818,7 +1065,8 @@ export const unmatchBankTransaction = (args: {
   expenseObligations?: ExpenseObligation[];
 }) => {
   const reconciliation = args.reconciliations.find(
-    (item) => item.bankTransactionId === args.bankTransactionId && item.status === 'matched'
+    (item) => item.bankTransactionId === args.bankTransactionId &&
+      (item.status === 'matched' || (item.status === 'ignored' && item.ignoredByRuleId))
   );
   if (!reconciliation) {
     return {
@@ -843,9 +1091,14 @@ export const unmatchBankTransaction = (args: {
       )
     : args.expensePayments;
   return {
-    reconciliations: args.reconciliations.filter(
-      (item) => item.bankTransactionId !== args.bankTransactionId
-    ),
+    reconciliations: reconciliation.automation || reconciliation.ignoredByRuleId ? args.reconciliations.map((item) => item !== reconciliation ? item : {
+      ...item, status: 'unmatched' as const, targetId: null, targetType: null, paymentId: null,
+      historicalPaymentId: item.paymentId, historicalPaymentLinkType: item.paymentLinkType,
+      paymentLinkType: null, updatedAt: new Date().toISOString(),
+      ...(item.automation ? { automation: { ...item.automation, reversedAt: new Date().toISOString() } } : {}),
+      auditHistory: [...(item.auditHistory ?? []), { action: 'reverse' as const, timestamp: new Date().toISOString(),
+        ruleId: item.automation?.ruleId ?? item.ignoredByRuleId!, paymentId: item.paymentId }],
+    }) : args.reconciliations.filter((item) => item.bankTransactionId !== args.bankTransactionId),
     rentPayments: filteredRentPayments.length === args.rentPayments.length
       ? args.rentPayments
       : filteredRentPayments,
@@ -920,10 +1173,150 @@ export const applyBankTransactionLifecycleToReconciliation = (args: {
           'created-bank-sync',
       } : {}),
       lifecycleReason: event.reason,
+      ...(item.automation ? { automation: { ...item.automation, reversedAt: timestamp },
+        auditHistory: [...(item.auditHistory ?? []), { action: 'reverse' as const, timestamp,
+          ruleId: item.automation.ruleId, paymentId: reconciliation.paymentId }] } : {}),
       lifecycleTransactionId: event.relatedBankTransactionId ?? null,
       updatedAt: timestamp,
     } : item);
   }
 
   return { reconciliations, rentPayments, expensePayments, expenseObligations };
+};
+
+/** Persist invalid matches as unmatched while retaining their payment provenance. */
+export const invalidateBankTransactionMatches = (args: {
+  bankTransactionIds: string[];
+  reconciliations: BankTransactionReconciliation[];
+  rentPayments: RentPayment[];
+  expensePayments: ExpensePayment[];
+  expenseObligations?: ExpenseObligation[];
+  timestamp?: string;
+}) => {
+  const ids = new Set(args.bankTransactionIds);
+  const invalid = args.reconciliations.filter((item) => ids.has(item.bankTransactionId) && item.status === 'matched');
+  if (!invalid.length) return { reconciliations: args.reconciliations, rentPayments: args.rentPayments,
+    expensePayments: args.expensePayments, expenseObligations: args.expenseObligations };
+  const reversed = applyBankTransactionLifecycleToReconciliation({
+    lifecycleEvents: invalid.map((item) => ({ bankTransactionId: item.bankTransactionId, reason: 'provider-reversed' as const })),
+    reconciliations: args.reconciliations, rentPayments: args.rentPayments,
+    expensePayments: args.expensePayments, expenseObligations: args.expenseObligations, timestamp: args.timestamp,
+  });
+  const invalidById = new Map(invalid.map((item) => [item.bankTransactionId, item]));
+  return { ...reversed, reconciliations: reversed.reconciliations.map((item) => {
+    const previous = invalidById.get(item.bankTransactionId);
+    if (!previous) return item;
+    return { ...item, status: 'unmatched' as const, targetType: null, targetId: null,
+      paymentId: null, paymentLinkType: null,
+      historicalPaymentId: previous.historicalPaymentId ?? previous.paymentId ?? null,
+      historicalPaymentLinkType: previous.historicalPaymentLinkType ?? previous.paymentLinkType ?? null,
+      lifecycleReason: null, lifecycleTransactionId: null };
+  }) };
+};
+
+
+/** Save a user's classification/ignore choice without creating financial records. */
+export const recordBankTransactionLearningDecision = (args: {
+  transaction: BankTransaction; reconciliations: BankTransactionReconciliation[];
+  rules: BankTransactionClassificationRule[]; context: BankReconciliationContext;
+  action: 'classify' | 'ignore'; choice: BankTransactionLearningChoice;
+  propertyId?: string; category?: BankTransactionCategory; recurring?: boolean; timestamp?: string;
+}) => {
+  const { transaction, context } = args;
+  const previous = args.reconciliations.find(item => item.bankTransactionId === transaction.id);
+  const account = context.cashAccounts?.find(item => item.id === transaction.cashAccountId);
+  if (transaction.pending || !Number.isFinite(transaction.amount) || transaction.amount === 0 ||
+    (transaction.lifecycleStatus && transaction.lifecycleStatus !== 'active') || transaction.reversedByBankTransactionId ||
+    (context.cashAccounts && (!account || !isCashAccountIncludedInPortfolio(account))) ||
+    (previous && ['matched', 'removed', 'reversed'].includes(previous.status)) ||
+    (previous?.status === 'ignored' && args.action !== 'ignore') ||
+    previous?.duplicateResolution?.status === 'conflict' || previous?.duplicateResolution?.status === 'confirmed' ||
+    findBankTransactionDuplicateCandidates(transaction, context.bankTransactions ?? [], args.reconciliations).length ||
+    (args.choice === 'always-ignore' && args.action !== 'ignore')) return null;
+  if (args.action === 'classify' && (!context.properties.some(item => item.id === args.propertyId) ||
+    !args.category || !BANK_TRANSACTION_CATEGORIES.includes(args.category) || (transaction.amount > 0 ? !['RENT', 'OTHER_INCOME'].includes(args.category) : ['RENT', 'OTHER_INCOME'].includes(args.category)))) return null;
+  const timestamp = args.timestamp ?? new Date().toISOString();
+  const rule = args.choice === 'once' ? null : createBankTransactionRule({
+    transaction, action: args.action, propertyId: args.propertyId, category: args.category,
+    recurring: args.recurring, permanentIgnore: args.choice === 'always-ignore', timestamp,
+  });
+  const next: BankTransactionReconciliation = {
+    ...previous, bankTransactionId: transaction.id,
+    status: args.action === 'ignore' ? 'ignored' : 'unmatched',
+    classification: args.action === 'classify' ? { propertyId: args.propertyId!, category: args.category!, recurring: args.recurring ?? false } : undefined,
+    createdAt: previous?.createdAt ?? timestamp, updatedAt: timestamp,
+  };
+  return {
+    reconciliations: [...args.reconciliations.filter(item => item.bankTransactionId !== transaction.id), next],
+    rules: rule ? [...args.rules, rule] : args.rules,
+  };
+};
+
+
+/** Persist permanent ignore decisions on import. Classification rules only suggest. */
+export const applyPermanentBankTransactionIgnores = (
+  transactions: BankTransaction[], reconciliations: BankTransactionReconciliation[],
+  rules: BankTransactionClassificationRule[], context: BankReconciliationContext
+) => {
+  let next = reconciliations;
+  for (const transaction of transactions) {
+    const prior = next.find(item => item.bankTransactionId === transaction.id);
+    if (prior && (prior.status !== 'unmatched' || prior.classification || prior.automation ||
+      prior.auditHistory?.some(event => event.action === 'reverse'))) continue;
+    const view = getBankReconciliationView(transaction, next, { ...context, bankTransactions: transactions, bankTransactionRules: rules });
+    if (view.learningSuggestion?.action !== 'ignore' || !view.learningSuggestion.permanentIgnore) continue;
+    const matchingRules = rules.filter(rule => matchBankTransactionRules(transaction, [rule]).suggestion);
+    if (matchingRules.some(rule => rule.action !== 'ignore' || rule.permanentIgnore !== true)) continue;
+    const timestamp = new Date().toISOString();
+    next = [...next.filter(item => item.bankTransactionId !== transaction.id), {
+      ...prior, bankTransactionId: transaction.id, status: 'ignored', ignoredByRuleId: view.learningSuggestion.ruleId,
+      auditHistory: [...(prior?.auditHistory ?? []), { action: 'automatic-ignore', timestamp, ruleId: view.learningSuggestion.ruleId }],
+      createdAt: prior?.createdAt ?? timestamp, updatedAt: timestamp,
+    }];
+  }
+  return next;
+};
+
+/** Apply only transactions still eligible in the saved rule preview, rechecking after each posting. */
+export const applySelectedHistoricalClassification = (args: {
+  ruleId: string;
+  transactionIds: string[];
+  reconciliations: BankTransactionReconciliation[];
+  context: BankReconciliationContext;
+  timestamp?: string;
+}) => {
+  let context = args.context;
+  let reconciliations = args.reconciliations;
+  let posted = 0;
+  let review = 0;
+  for (const id of [...new Set(args.transactionIds)]) {
+    const transaction = context.bankTransactions?.find(item => item.id === id);
+    if (!transaction || transaction.pending ||
+      (transaction.lifecycleStatus && transaction.lifecycleStatus !== 'active')) { review++; continue; }
+    const view = getBankReconciliationView(transaction, reconciliations, context);
+    const rule = view.learningSuggestion;
+    if (!['unmatched', 'suggested'].includes(view.status) || view.conflictingRuleIds?.length ||
+      rule?.ruleId !== args.ruleId || rule.action !== 'classify' || !rule.propertyId || !rule.category) {
+      review++; continue;
+    }
+    let result: ReturnType<typeof confirmBankTransactionMatch> = null;
+    if (transaction.amount < 0 && !['RENT', 'OTHER_INCOME'].includes(rule.category)) {
+      result = categorizeBankTransaction({ transaction, propertyId: rule.propertyId,
+        category: rule.category as PropertyExpenseCategory, reconciliations, context, timestamp: args.timestamp });
+    } else if (transaction.amount > 0 && rule.category === 'RENT') {
+      const match = suggestBankTransactionMatch(transaction, context, reconciliations);
+      if (match?.targetType === 'rent-receivable' && match.propertyId === rule.propertyId) {
+        result = confirmBankTransactionMatch({ transaction, targetType: match.targetType, targetId: match.targetId,
+          reconciliations, context, timestamp: args.timestamp });
+      }
+    }
+    if (!result) { review++; continue; }
+    reconciliations = result.reconciliations;
+    context = { ...context, rentReceivables: result.rentReceivables, rentPayments: result.rentPayments,
+      expenseObligations: result.expenseObligations, expensePayments: result.expensePayments };
+    posted++;
+  }
+  return { posted, review, reconciliations, rentReceivables: context.rentReceivables,
+    rentPayments: context.rentPayments, expenseObligations: context.expenseObligations,
+    expensePayments: context.expensePayments };
 };

@@ -6,6 +6,7 @@ import { DEFAULT_SETTINGS } from '../src/common/utils/settingsStore';
 import {
   emptyPortfolioData, saveUserPortfolio, loadUserPortfolio, loadUserPortfolioHydrationSnapshot,
   importUserAccountBackup, saveUserRecoverySnapshot, loadUserRecoverySnapshot,
+  normalizeDemoAccountState, resetDemoAccountData,
   serializeUserPortfolioForPersistence,
   type UserAccountBackup, type UserPortfolioData,
 } from '../src/platforms/web/services/localAccountStore';
@@ -100,11 +101,45 @@ test('aborted overwrite preserves the previously committed complete snapshot', a
 test('rapid A/B writes preserve invocation order and capture inputs before queue execution', async () => {
   const a = makePortfolio(1024 * 1024), b = makePortfolio(200);
   const expected = structuredClone(b);
+  const captured = structuredClone(b);
   const first = saveUserPortfolio(user.id, a);
-  const second = saveUserPortfolio(user.id, b);
+  const second = first.then(revision => saveUserPortfolio(user.id, captured, revision));
   b.properties[0].notes = 'mutation after save';
   await Promise.all([first, second]);
   assert.deepEqual(await loadUserPortfolio(user.id), expected);
+});
+
+test('autosave revisions reject a stale tab and preserve latest financial and reconciliation records', async () => {
+  const initial = makePortfolio();
+  initial.bankTransactions = [{ id: 'tx', connectionId: 'c', accountId: 'a', providerName: 'manual', transactionDate: '2026-01-01', amount: -10, description: 'x', currency: 'USD', status: 'posted' } as never];
+  initial.bankTransactionReconciliations = [{ id: 'rec', transactionId: 'tx', status: 'matched', expensePaymentId: 'p' } as never];
+  await saveUserPortfolio(user.id, initial);
+  const tabA = await loadUserPortfolioHydrationSnapshot(user.id);
+  const tabB = await loadUserPortfolioHydrationSnapshot(user.id);
+  const saveA = createPortfolioPersistence(user.id, () => {}, tabA.revision);
+  const saveB = createPortfolioPersistence(user.id, () => {}, tabB.revision);
+  const newer = makePortfolio(101);
+  newer.bankTransactions = initial.bankTransactions;
+  newer.bankTransactionReconciliations = initial.bankTransactionReconciliations;
+  await saveA.save(newer);
+  await assert.rejects(saveB.save(makePortfolio(202)), /changed in another tab/);
+  const stored = await loadUserPortfolio(user.id);
+  assert.equal(stored.properties[0].notes, newer.properties[0].notes);
+  assert.deepEqual(stored.bankTransactions, initial.bankTransactions);
+  assert.deepEqual(stored.bankTransactionReconciliations, initial.bankTransactionReconciliations);
+});
+
+test('sequential autosaves advance revision and conflict pauses retries', async () => {
+  const hydration = await loadUserPortfolioHydrationSnapshot(user.id);
+  const statuses: PersistenceStatus[] = [];
+  const persistence = createPortfolioPersistence(user.id, status => statuses.push(status), hydration.revision);
+  await Promise.all([persistence.save(makePortfolio(100)), persistence.save(makePortfolio(200))]);
+  assert.equal((await loadUserPortfolio(user.id)).properties[0].notes, 'x'.repeat(200));
+  const stale = createPortfolioPersistence(user.id, status => statuses.push(status), null);
+  await assert.rejects(stale.save(makePortfolio(300)), /changed in another tab/);
+  await assert.rejects(stale.save(makePortfolio(400)), /paused after a conflict/);
+  assert.ok(statuses.includes('conflict'));
+  assert.equal((await loadUserPortfolio(user.id)).properties[0].notes, 'x'.repeat(200));
 });
 
 test('remote large backup save/load/import/readback/hydration uses canonical IndexedDB', async () => {
@@ -124,6 +159,40 @@ test('remote large backup save/load/import/readback/hydration uses canonical Ind
   assert.deepEqual(await loadUserPortfolio(user.id), payload.portfolio);
   await hydrateAccountWorkspace(user);
   assert.deepEqual((await loadUserPortfolioHydrationSnapshot(user.id)).portfolio, payload.portfolio);
+});
+
+test('backup import round-trips populated financial and banking collections', async () => {
+  const portfolio = makePortfolio();
+  portfolio.bankTransactions = [{
+    id: 'transaction-1', connectionId: 'connection-1', accountId: 'account-1',
+    providerName: 'manual', transactionDate: '2026-01-10', amount: -125,
+    description: 'Property repair', currency: 'USD', status: 'posted',
+  }] as unknown as UserPortfolioData['bankTransactions'];
+  portfolio.bankTransactionReconciliations = [
+    { id: 'reconciliation-matched', transactionId: 'transaction-1', status: 'matched', expensePaymentId: 'payment-1' },
+    { id: 'reconciliation-ignored', transactionId: 'transaction-2', status: 'ignored' },
+  ] as unknown as UserPortfolioData['bankTransactionReconciliations'];
+  portfolio.bankTransactionSyncStates = [{
+    id: 'sync-1', connectionId: 'connection-1', status: 'success', lastSyncedAt: '2026-01-11T00:00:00.000Z',
+  }] as unknown as UserPortfolioData['bankTransactionSyncStates'];
+  portfolio.rentReceivables = [{ id: 'receivable-1', propertyId: 'property-1', amount: 1500, status: 'partially-paid' }] as unknown as UserPortfolioData['rentReceivables'];
+  portfolio.rentPayments = [{ id: 'rent-payment-1', receivableId: 'receivable-1', amount: 1000, allocations: [{ id: 'allocation-1', amount: 1000 }] }] as unknown as UserPortfolioData['rentPayments'];
+  portfolio.propertyExpenseRules = [{ id: 'rule-1', propertyId: 'property-1', category: 'repairs', matchText: 'repair' }] as unknown as UserPortfolioData['propertyExpenseRules'];
+  portfolio.expenseObligations = [{ id: 'obligation-1', propertyId: 'property-1', amount: 125, status: 'partially-paid' }] as unknown as UserPortfolioData['expenseObligations'];
+  portfolio.expensePayments = [{ id: 'payment-1', obligationId: 'obligation-1', bankTransactionId: 'transaction-1', amount: 125, allocations: [{ id: 'expense-allocation-1', amount: 125 }] }] as unknown as UserPortfolioData['expensePayments'];
+
+  await importUserAccountBackup(user, backup(portfolio));
+  assert.deepEqual(await loadUserPortfolio(user.id), portfolio);
+});
+
+test('malformed financial backup is rejected without replacing the existing portfolio', async () => {
+  const existing = makePortfolio();
+  await importUserAccountBackup(user, backup(existing));
+  const invalid = backup() as UserAccountBackup & { portfolio: UserPortfolioData & { bankTransactions: unknown } };
+  (invalid.portfolio as unknown as Record<string, unknown>).bankTransactions = { malformed: true };
+
+  await assert.rejects(importUserAccountBackup(user, invalid), /Invalid backup/);
+  assert.deepEqual(await loadUserPortfolio(user.id), existing);
 });
 
 test('disabled account backup mode skips remote autosave and remote hydration', async () => {
@@ -179,7 +248,13 @@ test('general backup excludes provider cursor and restored Plaid links require b
   assert.equal(restored.bankConnections[0].connectionStatus, 'needs-reauthentication');
   assert.equal(restored.bankConnections[0].syncStatus, 'needs-reauth');
   assert.equal(restored.bankConnections[0].needsReauth, true);
-  assert.deepEqual(restored.bankTransactionSyncStates, []);
+  assert.deepEqual(restored.bankTransactionSyncStates, [{
+    connectionId: connection.id,
+    providerName: 'plaid',
+    providerEnvironment: 'sandbox',
+    syncStatus: 'success',
+    updatedAt: '2026-09-21T00:00:00.000Z',
+  }]);
 });
 
 test('remote-only bootstrap imports large snapshot before publishing authoritative hydration', async () => {
@@ -209,7 +284,7 @@ test('canonical valid data wins over different legacy and larger remote snapshot
 });
 
 test('corrupt canonical data blocks bootstrap without overwriting legacy or canonical', async () => {
-  await accountSnapshotTransaction('portfolios', user.id, { broken: true });
+  await accountSnapshotTransaction('portfolios', user.id, { broken: true }, false, (await loadUserPortfolioHydrationSnapshot(user.id)).revision);
   const raw = JSON.stringify(makePortfolio());
   storage.set('re-portfolio-user-data:' + user.id, raw);
   await assert.rejects(hydrateAccountWorkspace(user), /Corrupt/);
@@ -257,7 +332,7 @@ test('application flow: add Oviedo autosaves durably before a fresh bootstrap', 
       properties: [...hydrated.portfolio.properties, oviedo],
     };
     const states: PersistenceStatus[] = [];
-    const autosave = createPortfolioPersistence(user.id, status => states.push(status));
+    const autosave = createPortfolioPersistence(user.id, status => states.push(status), (await loadUserPortfolioHydrationSnapshot(user.id)).revision);
 
     // This is the normal App autosave boundary after handleAddProperty updates React state.
     const normalPersistence = autosave.save(reactPortfolio);
@@ -304,7 +379,7 @@ test('production autosave gate: Add Oviedo -> Saved -> raw IndexedDB -> fresh bo
     // Same state transition as handleAddProperty: add a normalized property to React B.
     const reactB = { ...hydrated.portfolio, properties: [...hydrated.portfolio.properties, oviedo] };
     const states: PersistenceStatus[] = [];
-    const persistence = createPortfolioPersistence(user.id, status => states.push(status));
+    const persistence = createPortfolioPersistence(user.id, status => states.push(status), (await loadUserPortfolioHydrationSnapshot(user.id)).revision);
     await persistence.save(reactB);
     assert.deepEqual(states, ['saving', 'saved']);
 
@@ -336,7 +411,7 @@ test('production autosave gate: Add Oviedo -> Saved -> raw IndexedDB -> fresh bo
 
 test('failed save is observable as error; retry reaches saved only after commit', async () => {
   const states: PersistenceStatus[] = [];
-  const persistence = createPortfolioPersistence(user.id, status => states.push(status));
+  const persistence = createPortfolioPersistence(user.id, status => states.push(status), (await loadUserPortfolioHydrationSnapshot(user.id)).revision);
   const portfolio = makePortfolio();
   const restore = abortWrites();
   try { await assert.rejects(persistence.save(portfolio)); }
@@ -350,7 +425,7 @@ test('failed save is observable as error; retry reaches saved only after commit'
 
 test('earlier save completion cannot display saved for a newer pending revision', async () => {
   const states: PersistenceStatus[] = [];
-  const persistence = createPortfolioPersistence(user.id, status => states.push(status));
+  const persistence = createPortfolioPersistence(user.id, status => states.push(status), (await loadUserPortfolioHydrationSnapshot(user.id)).revision);
   await Promise.all([persistence.save(makePortfolio(100)), persistence.save(makePortfolio(200))]);
   assert.deepEqual(states, ['saving', 'saving', 'saved']);
 });
@@ -383,7 +458,7 @@ test('migration insert cannot overwrite a canonical snapshot created concurrentl
 test('reverting while a write is pending persists the original state last', async () => {
   const original = makePortfolio(100);
   await saveUserPortfolio(user.id, original);
-  const persistence = createPortfolioPersistence(user.id, () => undefined);
+  const persistence = createPortfolioPersistence(user.id, () => undefined, (await loadUserPortfolioHydrationSnapshot(user.id)).revision);
   await Promise.all([persistence.save(makePortfolio(200)), persistence.save(original)]);
   assert.deepEqual(await loadUserPortfolio(user.id), original);
 });
@@ -411,7 +486,7 @@ test('gallery legacy migration remains readable after canonical save', async () 
 
 test('serialization failure reaches the observable UI error state', async () => {
   const states: PersistenceStatus[] = [];
-  const persistence = createPortfolioPersistence(user.id, status => states.push(status));
+  const persistence = createPortfolioPersistence(user.id, status => states.push(status), (await loadUserPortfolioHydrationSnapshot(user.id)).revision);
   const portfolio = makePortfolio();
   (portfolio.properties[0] as unknown as Record<string, unknown>).cycle = portfolio;
   await assert.rejects(persistence.save(portfolio));
@@ -440,4 +515,47 @@ test('remote writes are serialized and retain the last invocation', async () => 
   releaseFirst();
   await Promise.all([first, second]);
   assert.equal(bodies[1].portfolio.properties[0].notes?.length, 200);
+});
+
+
+test('non-autosave writes cannot erase newer decisions without the observed revision', async () => {
+  const original = makePortfolio();
+  const oldRevision = await saveUserPortfolio(user.id, original);
+  const newer = makePortfolio(222);
+  newer.bankTransactionReconciliations = [{ bankTransactionId: 'synthetic-ignored', status: 'ignored', createdAt: '2026-01-01', updatedAt: '2026-01-01' }];
+  const nextRevision = await saveUserPortfolio(user.id, newer, oldRevision);
+  assert.notEqual(nextRevision, oldRevision);
+  await assert.rejects(saveUserPortfolio(user.id, original), /changed in another tab/);
+  await assert.rejects(saveUserPortfolio(user.id, original, oldRevision), /changed in another tab/);
+  await assert.rejects(accountSnapshotTransaction('portfolios', user.id, original), /changed in another tab/);
+  await assert.rejects(importUserAccountBackup(user, backup(original)), /changed in another tab/);
+  await assert.rejects(importUserAccountBackup(user, backup(original), oldRevision), /changed in another tab/);
+  assert.deepEqual(await loadUserPortfolio(user.id), newer);
+});
+
+test('logout flush and backup restore share autosave revisions and stop on conflict', async () => {
+  const firstRevision = await saveUserPortfolio(user.id, makePortfolio());
+  const active = createPortfolioPersistence(user.id, () => {}, firstRevision);
+  const stale = createPortfolioPersistence(user.id, () => {}, firstRevision);
+  await active.save(makePortfolio(201));
+  await active.restore(user, backup(makePortfolio(202)));
+  await active.save(makePortfolio(203));
+  await assert.rejects(stale.save(makePortfolio(300)), /changed in another tab/);
+  await assert.rejects(stale.restore(user, backup()), /paused after a conflict/);
+  assert.equal((await loadUserPortfolio(user.id)).properties[0].notes, 'x'.repeat(203));
+});
+
+test('demo normalization and reset cannot acquire a fresh revision for a stale replacement', async () => {
+  const demo = { ...user, email: 'admin' };
+  const oldRevision = await saveUserPortfolio(demo.id, makePortfolio(100));
+  const active = createPortfolioPersistence(demo.id, () => {}, oldRevision);
+  const stale = createPortfolioPersistence(demo.id, () => {}, oldRevision);
+  await active.save(makePortfolio(200));
+  await assert.rejects(normalizeDemoAccountState(demo, makePortfolio(300)), /changed in another tab/);
+  await assert.rejects(resetDemoAccountData(demo, makePortfolio(300), oldRevision), /changed in another tab/);
+  await assert.rejects(stale.resetDemo(demo, makePortfolio(300)), /changed in another tab/);
+  assert.equal((await loadUserPortfolio(demo.id)).properties[0].notes, 'x'.repeat(200));
+  await active.resetDemo(demo, makePortfolio(400));
+  await active.save(makePortfolio(500));
+  assert.equal((await loadUserPortfolio(demo.id)).properties[0].notes, 'x'.repeat(500));
 });

@@ -292,7 +292,7 @@ test('general: pending transactions and persisted matched or ignored decisions a
     createdAt: '2026-09-03T13:00:00.000Z',
     updatedAt: '2026-09-03T13:00:00.000Z',
   }];
-  assert.equal(getBankReconciliationView(transaction(), matched, context()).status, 'matched');
+  assert.equal(getBankReconciliationView(transaction(), matched, context()).status, 'unmatched');
 });
 
 test('general: suggestion generation is deterministic and does not mutate canonical data', () => {

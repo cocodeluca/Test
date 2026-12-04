@@ -246,6 +246,7 @@ export type PropertyExpenseCategory =
 export type PropertyExpenseFrequency = 'MONTHLY' | 'QUARTERLY' | 'ANNUAL' | 'ONE_TIME';
 export type ExpenseObligationStatus = 'UPCOMING' | 'DUE' | 'PARTIAL' | 'PAID' | 'OVERDUE';
 export type ExpensePaymentSource = 'manual' | 'bank_import' | 'bank_sync';
+export type ExpenseTaxTreatment = 'deductible' | 'non-deductible' | 'unknown';
 
 export type PropertyExpenseAmountField =
   | 'communityMonthly'
@@ -280,6 +281,7 @@ export interface PropertyExpenseRule {
   dueMonth?: number;
   isActive: boolean;
   notes?: string;
+  taxTreatment?: ExpenseTaxTreatment;
   amountSource?: { kind: 'property-field'; field: PropertyExpenseAmountField };
 }
 
@@ -287,6 +289,7 @@ export interface ExpenseObligation {
   id: string;
   propertyId: string;
   expenseRuleId?: string;
+  isOneTime?: boolean;
   category: PropertyExpenseCategory;
   label: string;
   period?: string;
@@ -295,11 +298,14 @@ export interface ExpenseObligation {
   currency: DisplayCurrency;
   generatedAt?: string;
   notes?: string;
+  taxTreatment?: ExpenseTaxTreatment;
 }
 
 export interface ExpensePaymentAllocation {
   obligationId: string;
   amount: number;
+  /** Reliable link used to avoid counting the same payment from legacy history twice. */
+  legacyPaymentHistoryId?: string;
 }
 
 export interface ExpensePayment {
@@ -566,6 +572,9 @@ export interface CashAccount {
   connectionId?: string | null;
   /** Linked accounts default to included when absent for backward compatibility. */
   isIncludedInPortfolio?: boolean;
+  /** User-confirmed duplicate account; retained for audit and excluded from liquidity. */
+  duplicateOfCashAccountId?: string | null;
+  duplicateAccountRejections?: string[];
   status: CashAccountStatus;
   syncStatus: SyncStatus;
   lastSyncedAt?: string | null;
@@ -645,24 +654,55 @@ export interface BankTransactionSyncState {
   updatedAt: string;
 }
 
-export type BankReconciliationStatus = 'unmatched' | 'suggested' | 'matched' | 'ignored' | 'removed' | 'reversed';
+export type BankReconciliationStatus = 'unmatched' | 'suggested' | 'matched' | 'ignored' | 'removed' | 'reversed' | 'duplicate-review' | 'duplicate';
 export type BankReconciliationLifecycleReason = 'provider-removed' | 'provider-reversed';
 export type BankReconciliationTargetType = 'rent-receivable' | 'expense-obligation';
 export type BankReconciliationPaymentLinkType = 'created-bank-sync' | 'linked-manual';
 
+export type BankTransactionCategory = PropertyExpenseCategory | 'RENT' | 'OTHER_INCOME';
+export type BankTransactionLearningChoice = 'once' | 'remember' | 'always-ignore';
+export interface BankTransactionClassificationRule {
+  automaticPostingApprovedAt?: string;
+  historicalPostingApproved?: boolean;
+  id: string;
+  name: string;
+  enabled: boolean;
+  priority: number;
+  action: 'classify' | 'ignore';
+  permanentIgnore?: boolean;
+  /** When both are set, both normalized values must match. */
+  counterparty?: string;
+  description?: string;
+  direction: 'inflow' | 'outflow';
+  currency: DisplayCurrency;
+  cashAccountId?: string;
+  minAmount?: number;
+  maxAmount?: number;
+  propertyId?: string;
+  category?: BankTransactionCategory;
+  recurring: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface BankTransactionReconciliation {
+  automation?: { ruleId: string; ruleName: string; reason: string; postedAt: string; reversedAt?: string };
+  auditHistory?: { action: 'automatic-post' | 'automatic-ignore' | 'reverse'; timestamp: string; ruleId: string; paymentId?: string | null }[];
   bankTransactionId: string;
   status: BankReconciliationStatus;
   targetType?: BankReconciliationTargetType | null;
   targetId?: string | null;
   /** Explicit user classification, potentially more specific than a configured utilities bill. */
   expenseCategory?: PropertyExpenseCategory | null;
+  classification?: { propertyId: string; category: BankTransactionCategory; recurring: boolean };
+  ignoredByRuleId?: string;
   paymentId?: string | null;
   paymentLinkType?: BankReconciliationPaymentLinkType | null;
   historicalPaymentId?: string | null;
   historicalPaymentLinkType?: BankReconciliationPaymentLinkType | null;
   lifecycleReason?: BankReconciliationLifecycleReason | null;
   lifecycleTransactionId?: string | null;
+  duplicateResolution?: { transactionId: string; canonicalTransactionId?: string; status: 'confirmed' | 'rejected' | 'conflict' } | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -1109,6 +1149,7 @@ export interface PortfolioMetrics {
   estimatedAnnualAfterTaxCashflow: number;
   estimatedMonthlyAfterTaxCashflow: number;
   actualTrailing12MonthsExpenses: number;
+  actualTrailing12MonthsCoverage?: 'unverified';
   projectedNext12MonthsExpenses: number;
 }
 
@@ -1128,6 +1169,7 @@ export interface PropertyMetrics {
   annualRentalIncome: number;
   totalAnnualExpenses: number;
   actualTrailing12MonthsExpenses: number;
+  actualTrailing12MonthsCoverage?: 'unverified';
   projectedNext12MonthsExpenses: number;
   monthlyExpensesEquivalent: number;
   totalMonthlyExpenses: number;

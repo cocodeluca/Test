@@ -42,6 +42,12 @@ export interface OpenBankingLinkSessionStore {
   }): Promise<OpenBankingLinkSession>;
   loadOwned(sessionId: string, ownerUserId: string): Promise<OpenBankingLinkSession | null>;
   consume(sessionId: string, ownerUserId: string): Promise<OpenBankingLinkSession>;
+  deleteOwnedForConnection(input: {
+    ownerUserId: string;
+    environment: PlaidEnvironment;
+    connectionId: string;
+    relatedSessionIds?: string[];
+  }): Promise<number>;
 }
 
 const isLinkSession = (value: unknown): value is OpenBankingLinkSession => {
@@ -134,6 +140,21 @@ export const createOpenBankingLinkSessionStore = (options: {
       }
       return session;
     },
+    async deleteOwnedForConnection(input) {
+      const relatedSessionIds = new Set(input.relatedSessionIds ?? []);
+      let deleted = 0;
+      for (const [sessionId, session] of sessions) {
+        if (
+          session.ownerUserId === input.ownerUserId &&
+          session.environment === input.environment &&
+          (session.connectionId === input.connectionId || relatedSessionIds.has(sessionId))
+        ) {
+          sessions.delete(sessionId);
+          deleted += 1;
+        }
+      }
+      return deleted;
+    },
   };
 };
 
@@ -207,6 +228,17 @@ export const createFileOpenBankingLinkSessionStore = (options: {
         throw new OpenBankingLinkSessionError();
       }
       return session;
+    },
+    async deleteOwnedForConnection(input) {
+      const sessions = readSessions();
+      const relatedSessionIds = new Set(input.relatedSessionIds ?? []);
+      const retained = sessions.filter((session) => !(
+        session.ownerUserId === input.ownerUserId &&
+        session.environment === input.environment &&
+        (session.connectionId === input.connectionId || relatedSessionIds.has(session.id))
+      ));
+      if (retained.length !== sessions.length) writeSessions(retained);
+      return sessions.length - retained.length;
     },
   };
 };

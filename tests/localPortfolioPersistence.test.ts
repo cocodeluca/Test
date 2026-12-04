@@ -5,6 +5,7 @@ import { mockCashAccounts, mockProperties } from '../src/common/data/mockData';
 import {
   emptyPortfolioData,
   loadUserPortfolio,
+  loadUserPortfolioHydrationSnapshot,
   saveUserPortfolio,
   type UserPortfolioData,
 } from '../src/platforms/web/services/localAccountStore';
@@ -68,7 +69,7 @@ test('an edited property valuation persists in account storage and reloads witho
         : property
     ),
   };
-  await saveUserPortfolio(user.id, editedPortfolio);
+  await saveUserPortfolio(user.id, editedPortfolio, (await loadUserPortfolioHydrationSnapshot(user.id)).revision);
 
   const storage = window.localStorage as unknown as MemoryStorage;
   const storedPortfolio = await loadUserPortfolio(user.id);
@@ -105,7 +106,7 @@ test('an edited cash balance uses the same account save/load path without duplic
         : account
     ),
   };
-  await saveUserPortfolio(user.id, editedPortfolio);
+  await saveUserPortfolio(user.id, editedPortfolio, (await loadUserPortfolioHydrationSnapshot(user.id)).revision);
 
   const storage = window.localStorage as unknown as MemoryStorage;
   installWindow(storage);
@@ -140,6 +141,7 @@ test('gallery persistence keeps lightweight full and thumbnail references withou
   const reloaded = (await loadUserPortfolio('gallery-ref-persistence'));
   assert.deepEqual(reloaded.properties[0].imageUrls, ['gallery-media:full-1', 'gallery-media:full-2']);
   assert.deepEqual(reloaded.properties[0].imageThumbnailUrls, ['gallery-media:thumb-1', 'gallery-media:thumb-2']);
+  assert.equal(reloaded.properties[0].primaryImageIndex, 1);
   assert.equal(reloaded.properties[0].imageUrl, 'gallery-media:full-1');
 });
 
@@ -166,7 +168,7 @@ test('portfolio above 512 KiB persists the new complete snapshot in the canonica
   const userId = 'portfolio-size-limit';
   await saveUserPortfolio(userId, makePortfolio({ properties: [mockProperties[0]] }));
   const oversized = makePortfolioAtSize(1024 * 1024);
-  await saveUserPortfolio(userId, oversized);
+  await saveUserPortfolio(userId, oversized, (await loadUserPortfolioHydrationSnapshot(userId)).revision);
   assert.deepEqual(await loadUserPortfolio(userId), oversized);
   assert.equal(window.localStorage.getItem('re-portfolio-user-data:' + userId), null);
 });

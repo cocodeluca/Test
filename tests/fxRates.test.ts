@@ -14,6 +14,7 @@ import {
   hydrateSettingsFxSnapshot,
 } from '../src/common/utils/fxRates';
 import { setCurrentSettings, DEFAULT_SETTINGS } from '../src/common/utils/settingsStore';
+import { createRentUpdateRuleTemplate } from '../src/common/utils/leaseUpdates';
 
 const buildSettings = (overrides: Partial<AppSettings> = {}): AppSettings => ({
   ...DEFAULT_SETTINGS,
@@ -386,6 +387,14 @@ test('cashflow calculations use centralized FX rates from settings', () => {
     cashInvested: 10000000,
   });
 
+  // Portfolio actual rent requires a current, explicitly active tenancy.
+  for (const property of [eurProperty, arsProperty]) {
+    property.activeLeaseId = `lease:${property.id}`;
+    property.leases = [{ id: property.activeLeaseId, name: 'FX test tenancy', startDate: '2025-01-01',
+      monthlyRent: property.monthlyRent, monthlyRentCurrency: property.monthlyRentCurrency,
+      active: true, adjustmentHistory: [],
+      rentUpdateRule: createRentUpdateRuleTemplate(property.country, property.monthlyRent, '2025-01-01') }];
+  }
   const metrics = calculatePortfolioMetrics([eurProperty, arsProperty], [], [], [], 'EUR');
   const swappedMetrics = calculatePortfolioMetrics([arsProperty, eurProperty], [], [], [], 'EUR');
 

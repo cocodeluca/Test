@@ -13,10 +13,20 @@ export interface PropertyDirectoryItem {
 
 export type PropertyDirectorySort = 'name' | 'value' | 'cashflow' | 'rent';
 
+export const getPropertyDirectoryHeroImageUrl = (
+  property: Property,
+  resolvedPrimaryImageUrl?: string
+): string | null => {
+  if (resolvedPrimaryImageUrl) return resolvedPrimaryImageUrl;
+  if (property.imageUrls?.length) return property.imageUrls[property.primaryImageIndex ?? 0] || property.imageUrls[0] || null;
+  return property.imageUrl || null;
+};
+
 export const buildPropertyDirectoryItems = (
   properties: Property[],
   metrics: PropertyMetrics[],
-  mortgages: Mortgage[] = []
+  mortgages: Mortgage[] = [],
+  resolvedPrimaryImageUrls: ReadonlyMap<string, string> = new Map()
 ): PropertyDirectoryItem[] => {
   const metricsById = new Map(metrics.map((metric) => [metric.id, metric]));
   const mortgagesByPropertyId = new Map(mortgages.map((mortgage) => [mortgage.propertyId, mortgage]));
@@ -39,7 +49,7 @@ export const buildPropertyDirectoryItems = (
       ltv: value > 0 && mortgagesByPropertyId.has(property.id)
         ? (mortgageBalance / value) * 100
         : null,
-      heroImageUrl: property.imageUrl || property.imageUrls?.[property.primaryImageIndex ?? 0] || null,
+      heroImageUrl: getPropertyDirectoryHeroImageUrl(property, resolvedPrimaryImageUrls.get(property.id)),
     }];
   });
 };

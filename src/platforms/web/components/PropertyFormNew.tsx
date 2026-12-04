@@ -45,6 +45,7 @@ import {
 import { useSettings } from '../context/SettingsContext';
 import { uploadPropertyGalleryPhotos } from '../services/propertyGalleryUpload';
 import { discardPendingGalleryMediaRefs } from '../services/galleryMediaStore';
+import { useResolvedGalleryUrls } from '../hooks/useResolvedGalleryUrls';
 import { CompactEditModal } from './CompactEditModal';
 import {
   appBorderClass,
@@ -105,6 +106,7 @@ interface PropertyFormData {
   rentRuleMinimumCapPct: number;
   rentRuleMaximumCapPct: number;
   rentRuleNotes: string;
+  rentDueDay: number | '';
   rentManualCustomSchedule: RentUpdateScheduleEntry[];
   rentAdjustmentHistory: RentAdjustmentHistoryEntry[];
   yearBuilt: number;
@@ -131,6 +133,8 @@ interface PropertyFormData {
   otherInitialOwnFundedCosts: number;
   totalInitialInvestment: number;
   currentEstimatedValue: number;
+  expectedAnnualAppreciationPct: number;
+  expectedRentGrowthPct: number;
   monthlyRent: number;
   annualIBI: number;
   annualHomeInsurance: number;
@@ -215,8 +219,9 @@ const propertyEditorSectionFields: Record<PropertyEditorSection, Array<keyof Pro
     'totalInitialInvestment',
     'currentEstimatedValue',
     'currentEstimatedValueCurrency',
+    'expectedAnnualAppreciationPct',
   ],
-  cashflow: ['monthlyRent', 'monthlyRentCurrency'],
+  cashflow: ['monthlyRent', 'monthlyRentCurrency', 'expectedRentGrowthPct'],
   'operating-expenses': [
     'annualIBI',
     'annualHomeInsurance',
@@ -232,6 +237,7 @@ const propertyEditorSectionFields: Record<PropertyEditorSection, Array<keyof Pro
   'lease-rent-rule': [
     'leaseType',
     'leaseEndDate',
+    'rentDueDay',
     'leaseContractSignatureDate',
     'securityDeposit',
     'securityDepositCurrency',
@@ -437,6 +443,7 @@ export const PropertyFormNew: React.FC<PropertyFormProps> = ({
     rentRuleMinimumCapPct: 0,
     rentRuleMaximumCapPct: 0,
     rentRuleNotes: '',
+    rentDueDay: '',
     rentManualCustomSchedule: [],
     rentAdjustmentHistory: [],
     yearBuilt: 0,
@@ -463,6 +470,8 @@ export const PropertyFormNew: React.FC<PropertyFormProps> = ({
     otherInitialOwnFundedCosts: 0,
     totalInitialInvestment: 0,
     currentEstimatedValue: 0,
+    expectedAnnualAppreciationPct: 0,
+    expectedRentGrowthPct: 0,
     monthlyRent: 0,
     annualIBI: 0,
     annualHomeInsurance: 0,
@@ -485,6 +494,7 @@ export const PropertyFormNew: React.FC<PropertyFormProps> = ({
     spainEstimatedMarginalTaxRate: 24,
     spainMonthsRentedInTaxYear: 12,
   });
+  const resolvedFormThumbnailUrls = useResolvedGalleryUrls(formData.imageThumbnailUrls);
   const [lastSavedFormData, setLastSavedFormData] = useState<PropertyFormData>(() => formData);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [imageUploadError, setImageUploadError] = useState<string | null>(null);
@@ -662,6 +672,7 @@ export const PropertyFormNew: React.FC<PropertyFormProps> = ({
         propertyType: editingProperty.propertyType ?? defaultPropertyType,
         leaseType: editingProperty.leaseType ?? '',
         leaseEndDate: editingProperty.leaseEndDate ?? '',
+        rentDueDay: activeLease.rentDueDay ?? '',
         leaseContractSignatureDate:
           activeLease.rentUpdateRule.contractSignatureDate ?? activeLease.startDate,
         rentRuleType: activeLease.rentUpdateRule.type,
@@ -708,6 +719,8 @@ export const PropertyFormNew: React.FC<PropertyFormProps> = ({
         otherInitialOwnFundedCosts: editingProperty.otherInitialOwnFundedCosts ?? 0,
         totalInitialInvestment: editingProperty.totalInitialInvestment,
         currentEstimatedValue: editingProperty.currentEstimatedValue,
+        expectedAnnualAppreciationPct: editingProperty.expectedAnnualAppreciationPct ?? editingProperty.expectedPropertyAppreciationPct ?? 0,
+        expectedRentGrowthPct: editingProperty.expectedRentGrowthPct ?? editingProperty.annualIncomeGrowthRate ?? 0,
         monthlyRent: editingProperty.monthlyRent,
         annualIBI: editingProperty.annualIBI,
         annualHomeInsurance: editingProperty.annualHomeInsurance,
@@ -771,6 +784,8 @@ export const PropertyFormNew: React.FC<PropertyFormProps> = ({
       'renovationCosts',
       'furnishingCosts',
       'currentEstimatedValue',
+      'expectedAnnualAppreciationPct',
+      'expectedRentGrowthPct',
       'rentRuleBaseRent',
       'builtAreaSqm',
       'bedrooms',
@@ -1045,6 +1060,7 @@ export const PropertyFormNew: React.FC<PropertyFormProps> = ({
       startDate: data.leaseContractSignatureDate || data.purchaseDate,
       endDate: data.leaseEndDate,
       monthlyRent: data.monthlyRent,
+      rentDueDay: data.rentDueDay === '' ? null : data.rentDueDay,
       monthlyRentCurrency: data.monthlyRentCurrency,
       securityDeposit: data.securityDeposit || null,
       securityDepositCurrency: data.securityDepositCurrency,
@@ -1110,16 +1126,11 @@ export const PropertyFormNew: React.FC<PropertyFormProps> = ({
       cashInvested: 0,
       annualRent: data.monthlyRent * 12,
       monthlyRentCurrency: data.monthlyRentCurrency,
-      annualIncomeGrowthRate: 0,
-      expectedRentGrowthPct: 0,
-      expectedAnnualAppreciationPct:
-        editingProperty?.expectedAnnualAppreciationPct ??
-        editingProperty?.expectedPropertyAppreciationPct ??
-        0,
+      annualIncomeGrowthRate: editingProperty?.annualIncomeGrowthRate ?? data.expectedRentGrowthPct,
+      expectedRentGrowthPct: data.expectedRentGrowthPct,
+      expectedAnnualAppreciationPct: data.expectedAnnualAppreciationPct,
       expectedPropertyAppreciationPct:
-        editingProperty?.expectedPropertyAppreciationPct ??
-        editingProperty?.expectedAnnualAppreciationPct ??
-        0,
+        editingProperty?.expectedPropertyAppreciationPct ?? data.expectedAnnualAppreciationPct,
       lastRentUpdateDate: '',
       lastPropertyValuationDate: '',
       communityMonthly: data.annualCommunityFees / 12,
@@ -1317,13 +1328,11 @@ export const PropertyFormNew: React.FC<PropertyFormProps> = ({
           : 'text-rose-700 dark:text-rose-300',
     },
     {
-      label: isBasicMode ? 'Property value' : 'Gross Yield',
-      value: isBasicMode
-        ? formatCurrencyValue(
+      label: 'Property value',
+      value: formatCurrencyValue(
             draftProperty.currentEstimatedValue,
             formData.currentEstimatedValueCurrency
-          )
-        : formatPercentage(liveFinancials.grossYield),
+          ),
       tone: appTextStrongClass,
     },
     ...(isBasicMode
@@ -1337,6 +1346,14 @@ export const PropertyFormNew: React.FC<PropertyFormProps> = ({
             label: 'Monthly expenses',
             value: formatCurrency(liveFinancials.totalMonthlyExpenses, formData.operatingCurrency),
             tone: 'text-amber-700 dark:text-amber-300',
+          },
+          {
+            label: t('properties.form.projectedAnnualAppreciation'),
+            value: formatCurrencyValue(
+              (draftProperty.currentEstimatedValue * formData.expectedAnnualAppreciationPct) / 100,
+              formData.currentEstimatedValueCurrency
+            ),
+            tone: 'text-indigo-700 dark:text-indigo-300',
           },
         ]
       : [
@@ -1365,16 +1382,24 @@ export const PropertyFormNew: React.FC<PropertyFormProps> = ({
       value: formatCurrency(liveFinancials.equity, formData.operatingCurrency),
       tone: appTextStrongClass,
     },
+    {
+      label: t('properties.form.projectedAnnualAppreciation'),
+      value: formatCurrencyValue(
+        (draftProperty.currentEstimatedValue * formData.expectedAnnualAppreciationPct) / 100,
+        formData.currentEstimatedValueCurrency
+      ),
+      tone: 'text-indigo-700 dark:text-indigo-300',
+    },
       ]),
   ];
   const sectionItems = useMemo(
     () =>
       [
-        { id: 'basic-info', label: 'Basic Info' },
-        { id: 'gallery', label: 'Documents' },
-        { id: 'investment-summary', label: 'Financial Info' },
-        { id: 'cashflow', label: 'Income' },
-        { id: 'operating-expenses', label: 'Expenses' },
+        { id: 'basic-info', label: t('properties.form.basicInformation') },
+        { id: 'gallery', label: t('properties.form.photosDocuments') },
+        { id: 'investment-summary', label: t('properties.form.purchaseAndInvestment') },
+        { id: 'cashflow', label: t('properties.form.income') },
+        { id: 'operating-expenses', label: t('properties.form.annualExpenses') },
         ...(trackingPreference === 'properties-and-mortgages' || trackingPreference === 'full-portfolio'
           ? [{ id: 'mortgage' as PropertyEditorSection, label: 'Mortgage' }]
           : []),
@@ -1795,8 +1820,17 @@ export const PropertyFormNew: React.FC<PropertyFormProps> = ({
       sectionStatusById={Object.fromEntries(
         sectionItems.map((section) => [section.id, { unsaved: sectionUnsavedState[section.id] }])
       )}
-      sectionWidthClassName="sm:max-w-3xl"
+      sectionWidthClassName="sm:max-w-[1320px]"
+      verticalSectionsNav
       sectionsAreLocked={initialSection !== null && initialSection !== undefined}
+      aside={showLiveResults ? <div className="space-y-2 p-4" aria-label="Live financial preview">
+        <h3 className={`text-xs font-semibold uppercase tracking-wide ${appTextMutedClass}`}>{t('properties.form.liveResults')}</h3>
+        {livePreviewItems.map((item) => <div key={item.label} className="rounded-xl border border-slate-200 bg-white p-3">
+          <div className={`text-[11px] ${appTextMutedClass}`}>{item.label}</div>
+          <div className={`mt-1 text-sm font-semibold tabular-nums ${item.tone}`}>{item.value}</div>
+          {item.label === 'ROCE' && liveFinancials.calculationIssues.some((issue) => issue.toLowerCase().includes('roce')) ? <p className="mt-1 text-xs text-slate-600">{liveFinancials.calculationIssues.find((issue) => issue.toLowerCase().includes('roce'))}</p> : null}
+        </div>)}
+      </div> : undefined}
     >
       <form onSubmit={handleSubmit} className="space-y-7 bg-[linear-gradient(180deg,rgba(247,250,253,0.98)_0%,rgba(251,253,255,1)_100%)] p-4 pb-28 sm:space-y-8 sm:p-6 sm:pb-6">
 
@@ -1809,12 +1843,12 @@ export const PropertyFormNew: React.FC<PropertyFormProps> = ({
           {showLiveResults ? (
             <div
               data-tutorial-id="form-live-results"
-              className={`rounded-[26px] border border-[rgba(201,213,227,0.95)] bg-[linear-gradient(180deg,rgba(244,248,253,0.95),rgba(238,244,251,0.92))] p-3 shadow-[0_14px_28px_-24px_rgba(15,23,42,0.18)] sm:p-4 ${tutorialTargetId === 'form-live-results' ? 'app-tutorial-target' : ''}`}
+              className={`rounded-[20px] border border-[rgba(201,213,227,0.95)] bg-[linear-gradient(180deg,rgba(244,248,253,0.95),rgba(238,244,251,0.92))] p-3 shadow-[0_14px_28px_-24px_rgba(15,23,42,0.18)] sm:p-4 xl:hidden ${tutorialTargetId === 'form-live-results' ? 'app-tutorial-target' : ''}`}
             >
               <div className="flex flex-col gap-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <p className="text-[11px] font-semibold uppercase tracking-[0.22em] text-[var(--app-text-soft)]">
-                    Live Results
+                    {t('properties.form.liveResults')}
                   </p>
                   <span className="text-[12px] text-[var(--app-text-soft)]">
                     Updates automatically
@@ -2049,9 +2083,9 @@ export const PropertyFormNew: React.FC<PropertyFormProps> = ({
                       >
                         <button type="button" onClick={() => handleSetPrimaryImage(index)} className="w-full">
                           <img
-                            src={formData.imageThumbnailUrls[index] ?? imageUrl}
+                            src={resolvedFormThumbnailUrls[index] ?? imageUrl}
                             alt={`Property upload ${index + 1}`}
-                            className="h-24 w-full bg-[var(--app-panel-inset)] object-contain object-center"
+                            className="aspect-[4/3] w-full bg-[var(--app-panel-inset)] object-cover object-center"
                           />
                         </button>
                         <div className={`flex items-center justify-between gap-2 border-t px-2 py-2 ${appBorderClass} ${appPanelInsetClass}`}>
@@ -2105,6 +2139,11 @@ export const PropertyFormNew: React.FC<PropertyFormProps> = ({
                   hint: 'This value can use a different currency from rent, expenses, or the mortgage.',
                 }
               )}
+              <div>
+                <label className={labelClass}>{t('properties.form.expectedAnnualAppreciationPct')}</label>
+                <input type="number" name="expectedAnnualAppreciationPct" value={formData.expectedAnnualAppreciationPct} onChange={handleChange} step="0.1" className={inputClass} />
+                <p className={`mt-1 text-xs ${appTextSoftClass}`}>{t('properties.form.projectionAssumptionHelp')}</p>
+              </div>
               <div><label className={labelClass}>{t('properties.form.acquisitionTaxes')}</label><input type="number" name="acquisitionTaxes" value={formData.acquisitionTaxes} onChange={handleChange} step="1" className={inputClass} /></div>
               <div><label className={labelClass}>{t('properties.form.notaryAndRegistryCosts')}</label><input type="number" name="notaryAndRegistryCosts" value={formData.notaryAndRegistryCosts} onChange={handleChange} step="1" className={inputClass} /></div>
               <div><label className={labelClass}>{t('properties.form.agencyFees')}</label><input type="number" name="agencyFees" value={formData.agencyFees} onChange={handleChange} step="1" className={inputClass} /></div>
@@ -2134,6 +2173,11 @@ export const PropertyFormNew: React.FC<PropertyFormProps> = ({
                   hint: 'Rent can use a different currency from the property value or mortgage.',
                 }
               )}
+              <div>
+                <label className={labelClass}>{t('properties.form.expectedRentGrowthPct')}</label>
+                <input type="number" name="expectedRentGrowthPct" value={formData.expectedRentGrowthPct} onChange={handleChange} step="0.1" className={inputClass} />
+                <p className={`mt-1 text-xs ${appTextSoftClass}`}>{t('properties.form.rentGrowthAssumptionHelp')}</p>
+              </div>
               {isGarageParking ? (
                 <div>
                   <label className={labelClass}>{t('properties.form.monthlyExpenses')}</label>
@@ -2159,15 +2203,21 @@ export const PropertyFormNew: React.FC<PropertyFormProps> = ({
           {showSection('operating-expenses') ? (
           <div>
             {renderSectionTitle('operating-expenses', isGarageParking ? t('properties.form.operatingCosts') : t('properties.form.annualExpenses'), 'border-orange-200')}
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-              <div><label className={labelClass}>{t('properties.form.annualIBI')}</label><input type="number" name="annualIBI" value={formData.annualIBI} onChange={handleChange} step="1" className={inputClass} /></div>
-              <div><label className={labelClass}>{t('properties.form.annualHomeInsurance')}</label><input type="number" name="annualHomeInsurance" value={formData.annualHomeInsurance} onChange={handleChange} step="1" className={inputClass} /></div>
-              {!isGarageParking ? <div><label className={labelClass}>{t('properties.form.annualNonPaymentInsurance')}</label><input type="number" name="annualNonPaymentInsurance" value={formData.annualNonPaymentInsurance} onChange={handleChange} step="1" className={inputClass} /></div> : null}
-              <div><label className={labelClass}>{t('properties.form.annualCommunityFees')}</label><input type="number" name="annualCommunityFees" value={formData.annualCommunityFees} onChange={handleChange} step="1" className={inputClass} /></div>
-              <div><label className={labelClass}>{t('properties.form.annualManagementFees')}</label><input type="number" name="annualManagementFees" value={formData.annualManagementFees} onChange={handleChange} step="1" className={inputClass} /></div>
-              <div><label className={labelClass}>{t('properties.form.annualMaintenance')}</label><input type="number" name="annualMaintenance" value={formData.annualMaintenance} onChange={handleChange} step="1" className={inputClass} /></div>
-              <div><label className={labelClass}>{t('properties.form.annualUtilitiesPaidByOwner')}</label><input type="number" name="annualUtilitiesPaidByOwner" value={formData.annualUtilitiesPaidByOwner} onChange={handleChange} step="1" className={inputClass} /></div>
-              {!isGarageParking ? <div><label className={labelClass}>{t('properties.form.annualOtherExpenses')}</label><input data-tutorial-id="form-monthly-expenses" type="number" name="annualOtherExpenses" value={formData.annualOtherExpenses} onChange={handleChange} step="1" className={`${inputClass} ${tutorialTargetId === 'form-monthly-expenses' ? 'app-tutorial-target' : ''}`} /></div> : null}
+            <div className="overflow-x-auto rounded-2xl border border-slate-200 bg-white">
+              <table className="w-full min-w-[560px] text-sm">
+                <thead className="bg-slate-50 text-left text-xs text-slate-600"><tr><th className="px-3 py-2">{t('properties.form.expenseCategory')}</th><th className="px-3 py-2">{t('properties.form.monthlyEquivalent')}</th><th className="px-3 py-2">{t('properties.form.annualAmount')}</th></tr></thead>
+                <tbody>{([
+                  ['annualIBI', 'properties.form.annualIBI'], ['annualHomeInsurance', 'properties.form.annualHomeInsurance'],
+                  ...(!isGarageParking ? [['annualNonPaymentInsurance', 'properties.form.annualNonPaymentInsurance']] : []),
+                  ['annualCommunityFees', 'properties.form.annualCommunityFees'], ['annualManagementFees', 'properties.form.annualManagementFees'],
+                  ['annualMaintenance', 'properties.form.annualMaintenance'], ['annualUtilitiesPaidByOwner', 'properties.form.annualUtilitiesPaidByOwner'],
+                  ...(!isGarageParking ? [['annualOtherExpenses', 'properties.form.annualOtherExpenses']] : []),
+                ] as Array<[keyof PropertyFormData, string]>).map(([field, labelKey]) => {
+                  const annual = Number(formData[field]) || 0;
+                  return <tr key={field} className="border-t border-slate-100"><th scope="row" className="px-3 py-2 text-left font-medium text-slate-700">{t(labelKey)}</th><td className="px-3 py-2 tabular-nums text-slate-600">{formatCurrency(annual / 12, formData.operatingCurrency)}</td><td className="w-40 px-3 py-2"><input aria-label={t(labelKey)} data-tutorial-id={field === 'annualOtherExpenses' ? 'form-monthly-expenses' : undefined} type="number" name={field} value={annual} onChange={handleChange} step="0.01" className={`${inputClass} min-w-0 py-2 text-right tabular-nums ${field === 'annualOtherExpenses' && tutorialTargetId === 'form-monthly-expenses' ? 'app-tutorial-target' : ''}`} /></td></tr>;
+                })}</tbody>
+                <tfoot className="border-t border-slate-200 bg-slate-50"><tr><th scope="row" className="px-3 py-2 text-left">{t('properties.form.expensesTotal')}</th><td className="px-3 py-2 font-semibold tabular-nums">{formatCurrency((formData.annualIBI + formData.annualHomeInsurance + (isGarageParking ? 0 : formData.annualNonPaymentInsurance) + formData.annualCommunityFees + formData.annualManagementFees + formData.annualMaintenance + formData.annualUtilitiesPaidByOwner + (isGarageParking ? 0 : formData.annualOtherExpenses)) / 12, formData.operatingCurrency)}</td><td className="px-3 py-2 text-right font-semibold tabular-nums">{formatCurrency(formData.annualIBI + formData.annualHomeInsurance + (isGarageParking ? 0 : formData.annualNonPaymentInsurance) + formData.annualCommunityFees + formData.annualManagementFees + formData.annualMaintenance + formData.annualUtilitiesPaidByOwner + (isGarageParking ? 0 : formData.annualOtherExpenses), formData.operatingCurrency)}</td></tr></tfoot>
+              </table>
             </div>
             {!isBasicMode ? (
             <details className={`mt-5 rounded-2xl border p-4 ${appBorderClass} ${appPanelInsetClass}`}>
@@ -2177,9 +2227,12 @@ export const PropertyFormNew: React.FC<PropertyFormProps> = ({
               <p className={`mt-2 text-sm ${appTextMutedClass}`}>
                 {t('propertiesUi.recurringExpenseEngineHelp')}
               </p>
+              <p className={`mt-2 text-xs leading-5 ${appTextMutedClass}`}>{t('properties.form.expensePrecedenceHelp')}</p>
               <div className="mt-4 space-y-4">
                 {formData.recurringExpenses.map((expense) => (
-                  <div key={expense.id} className={`rounded-2xl border p-4 ${appBorderClass} ${appPanelClass}`}>
+                  <details key={expense.id} className={`rounded-xl border ${appBorderClass} ${appPanelClass}`}>
+                    <summary className={`cursor-pointer px-4 py-3 text-sm font-semibold ${appTextStrongClass}`}>{expense.label} <span className={`ml-2 text-xs font-normal ${appTextMutedClass}`}>{expense.billingFrequency} · {formatCurrency(expense.lastKnownAmount, formData.operatingCurrency)}</span></summary>
+                    <div className="border-t border-slate-200 p-3 sm:p-4">
                     <div className="mb-3 flex items-center justify-between gap-3">
                       <h4 className={`text-sm font-semibold ${appTextStrongClass}`}>{expense.label}</h4>
                       <button type="button" onClick={() => removeRecurringExpense(expense.id)} className={`rounded-xl px-3 py-1.5 text-xs ${appButtonMutedClass}`}>
@@ -2281,7 +2334,8 @@ export const PropertyFormNew: React.FC<PropertyFormProps> = ({
                         ))}
                       </div>
                     ) : null}
-                  </div>
+                    </div>
+                  </details>
                 ))}
                 <button type="button" onClick={addRecurringExpense} className={`rounded-xl px-4 py-2.5 text-sm ${appButtonMutedClass}`}>
                   Add recurring expense
@@ -2318,6 +2372,11 @@ export const PropertyFormNew: React.FC<PropertyFormProps> = ({
           <div>
             {renderSectionTitle('lease-rent-rule', 'Lease & Rent Update Rule', 'border-cyan-200')}
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+              <div>
+                <label htmlFor="rentDueDay" className={labelClass}>{t('properties.form.rentDueDay')}</label>
+                <input id="rentDueDay" type="number" name="rentDueDay" value={formData.rentDueDay} onChange={(event) => setFormData((current) => ({ ...current, rentDueDay: event.target.value === '' ? '' : Number(event.target.value) }))} min="1" max="31" step="1" className={inputClass} />
+                <p className={`mt-1 text-xs ${appTextSoftClass}`}>{t('properties.form.rentDueDayHelper')}</p>
+              </div>
               <div>
                 <label className={labelClass}>Lease type</label>
                 <input name="leaseType" value={formData.leaseType} onChange={handleChange} placeholder={t('properties.form.leaseTypePlaceholder')} className={inputClass} />
@@ -2554,7 +2613,7 @@ export const PropertyFormNew: React.FC<PropertyFormProps> = ({
             </div>
           ) : null}
 
-          <div className="modal-footer -mx-4 -mb-4 mt-6 flex justify-end gap-3 sm:-mx-6 sm:-mb-6">
+          <div className="modal-footer sticky bottom-0 z-20 -mx-4 -mb-4 mt-6 flex justify-end gap-3 border-t border-slate-200 bg-white/95 px-4 py-3 backdrop-blur sm:-mx-6 sm:-mb-6 sm:px-6">
             <button type="button" onClick={handleSectionCancel} className={`rounded-xl px-6 py-2.5 ${appButtonMutedClass}`}>
               Cancel
             </button>

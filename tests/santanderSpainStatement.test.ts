@@ -117,6 +117,15 @@ test('deduplicates repeat and overlapping statements, uses canonical transaction
   assert.doesNotMatch(JSON.stringify(first), /ES1200000000000000000000|Test Holder/);
   assert.equal(getSantanderImportPreview(statement, first.transactions).duplicateCount, 2);
 
+  // An overlap is an upsert keyed by the stable statement identity, so linked
+  // reconciliation state outside this collection continues to address the same row.
+  const stableId = first.transactions[0].id;
+  const overlapWithoutNewRows = applySantanderStatementImport(statement, first.accounts, first.transactions,
+    'synthetic-user', 'EUR', { EUR: 1 }, '2026-04-03T13:00:00Z');
+  assert.equal(overlapWithoutNewRows.transactions.length, first.transactions.length);
+  assert.equal(overlapWithoutNewRows.transactions[0].id, stableId);
+  assert.equal(overlapWithoutNewRows.newTransactions.length, 0);
+
   const repeat = applySantanderStatementImport(statement, first.accounts, first.transactions,
     'synthetic-user', 'EUR', { EUR: 1 }, '2026-04-04T00:00:00Z');
   assert.equal(repeat.newTransactions.length, 0);
@@ -141,12 +150,28 @@ test('deduplicates repeat and overlapping statements, uses canonical transaction
     getBankTransactionIdentity({ ...updated.transactions[0], providerName: 'plaid' }));
 
   (globalThis as typeof globalThis & { indexedDB: IDBFactory }).indexedDB = new IDBFactory();
-  const portfolio = { ...emptyPortfolioData, cashAccounts: updated.accounts, bankTransactions: updated.transactions };
+  const decisions = [
+    { bankTransactionId: updated.transactions[0].id, status: 'matched' as const, targetType: 'expense-obligation' as const,
+      targetId: 'one-off-expense', expenseCategory: 'HOME_INSURANCE' as const, paymentId: 'manual-payment',
+      paymentLinkType: 'linked-manual' as const, createdAt: '2026-04-03T12:00:00Z', updatedAt: '2026-04-03T12:00:00Z' },
+    { bankTransactionId: updated.transactions[1].id, status: 'ignored' as const,
+      createdAt: '2026-04-03T12:00:00Z', updatedAt: '2026-04-03T12:00:00Z' },
+  ];
+  const afterDecisionOverlap = applySantanderStatementImport(overlap, updated.accounts, updated.transactions,
+    'synthetic-user', 'EUR', { EUR: 1 });
+  assert.deepEqual(afterDecisionOverlap.transactions.map((item) => item.id), updated.transactions.map((item) => item.id));
+  const portfolio = { ...emptyPortfolioData, cashAccounts: afterDecisionOverlap.accounts,
+    bankTransactions: afterDecisionOverlap.transactions, bankTransactionReconciliations: decisions,
+    expensePayments: [{ id: 'manual-payment', propertyId: 'synthetic-property', paidDate: '2026-04-03',
+      amount: 12.34, currency: 'EUR' as const, allocations: [], source: 'manual' as const }] };
   await saveUserPortfolio('statement-test-user', portfolio);
   const loaded = await loadUserPortfolio('statement-test-user');
   assert.equal(loaded.cashAccounts.find((account) => account.id === updated.account.id)?.balanceSnapshotAt,
     '2026-04-04T14:00:00');
   assert.deepEqual((loaded.bankTransactions ?? []).map((transaction) => transaction.id), updated.transactions.map((transaction) => transaction.id));
+  assert.deepEqual(loaded.bankTransactionReconciliations?.map((item) => [item.bankTransactionId, item.status, item.expenseCategory]),
+    decisions.map((item) => [item.bankTransactionId, item.status, item.expenseCategory]));
+  assert.equal(loaded.expensePayments?.[0].source, 'manual');
   assert.doesNotMatch(JSON.stringify(loaded), /ES1200000000000000000000|Test Holder/);
 });
 

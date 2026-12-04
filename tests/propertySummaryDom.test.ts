@@ -110,6 +110,11 @@ test('renders the compact Summary hero, KPI strip, valuation and mortgage sectio
   assert.match(markup, /property-summary-overview/);
   assert.match(markup, /Málaga Apartment/);
   assert.match(markup, /Compra y valoracion/);
+  assert.match(markup, /Rental Performance|Rendimiento del alquiler/);
+  assert.match(markup, /Investment Overview|Resumen de inversion/);
+  assert.match(markup, /Expense History|Gastos/);
+  assert.match(markup, /Property equity/);
+  assert.match(markup, /text-\[1\.7rem\]/);
   assert.match(markup, /CaixaBank/);
   assert.ok(renderedLtv, 'expected the rendered summary to include an LTV percentage');
   assert.equal(Number(renderedLtv[1].replace(',', '.')), Number(expectedLtv.toFixed(1)));

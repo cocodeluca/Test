@@ -270,6 +270,19 @@ const createLinkSessions = (pool: DatabasePool, now: () => Date): OpenBankingLin
     if (!result.rowCount) throw new OpenBankingLinkSessionError();
     return mapLinkSession(result.rows[0]);
   },
+  async deleteOwnedForConnection(input) {
+    const result = await pool.query(`
+      DELETE FROM link_sessions
+      WHERE owner_user_id=$1 AND environment=$2
+        AND (connection_id=$3 OR id = ANY($4::uuid[]))
+    `, [
+      input.ownerUserId,
+      input.environment,
+      input.connectionId,
+      input.relatedSessionIds ?? [],
+    ]);
+    return result.rowCount ?? 0;
+  },
 });
 
 const connectionSecretContext = (
@@ -708,6 +721,18 @@ const createOAuthRecovery = (pool: DatabasePool, key: Buffer): OAuthRecoveryStor
         WHERE owner_user_id=$1 AND environment=$2 ORDER BY created_at
       `, [input.ownerUserId, input.environment]);
       return result.rows.map((row) => mapRecovery(row, key));
+    },
+    async deleteOwnedForConnection(input) {
+      const result = await pool.query(`
+        DELETE FROM oauth_recovery_states
+        WHERE owner_user_id=$1 AND environment=$2
+          AND (connection_id=$3 OR completed_connection_id=$3)
+        RETURNING link_session_id
+      `, [input.ownerUserId, input.environment, input.connectionId]);
+      return {
+        deleted: result.rowCount ?? 0,
+        linkSessionIds: result.rows.map((row) => String(row.link_session_id)),
+      };
     },
   };
 };

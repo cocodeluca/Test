@@ -91,14 +91,23 @@ const mergeCanonicalRentReceivables = (
 };
 
 export const deriveBankReconciliationTargets = (
-  context: BankReconciliationTargetContext
+  context: BankReconciliationTargetContext,
+  options: { includeHistoricalLeasePeriods?: boolean } = {}
 ): BankReconciliationTargets => {
   const today = context.today ?? new Date();
+  const rentProperties = options.includeHistoricalLeasePeriods
+    ? context.properties.map(property => ({ ...property, leases: property.leases?.map(lease => ({
+      ...lease,
+      // Manual statement allocation may inspect the verified lease history even
+      // when routine Rent Collection tracking began later.
+      rentTrackingStartDate: lease.startDate,
+    })) }))
+    : context.properties;
   // Keep rent-period eligibility exactly aligned with Rent Collection: through the
   // current rent period, never by a reconciliation-specific period calculation.
   const rentReceivables = mergeCanonicalRentReceivables(
     context.rentReceivables,
-    generateRentReceivables(context.properties, context.rentReceivables, {
+    generateRentReceivables(rentProperties, context.rentReceivables, {
     today,
     throughPeriod: toRentPeriod(today),
     payments: context.rentPayments,

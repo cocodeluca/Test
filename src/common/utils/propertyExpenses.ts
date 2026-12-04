@@ -101,12 +101,14 @@ export const generateExpenseObligations = (
         id,
         propertyId: rule.propertyId,
         expenseRuleId: rule.id,
+        isOneTime: rule.frequency === 'ONE_TIME',
         category: rule.category,
         label: rule.label,
         period,
         dueDate,
         expectedAmount: amount,
         currency: rule.currency,
+        taxTreatment: rule.taxTreatment ?? 'unknown',
         generatedAt: toIsoDate(options.today ?? new Date()),
         notes: rule.notes,
       });
@@ -182,15 +184,18 @@ export const createManualExpensePayment = (args: {
 export const createOneTimeExpenseObligation = (args: {
   id?: string; propertyId: string; category: PropertyExpenseCategory; label: string;
   expectedAmount: number; currency: DisplayCurrency; dueDate: string; notes?: string;
+  taxTreatment?: import('../types').ExpenseTaxTreatment;
 }): ExpenseObligation => ({
   id: args.id ?? `expense-obligation:manual:${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
   propertyId: args.propertyId,
+  isOneTime: true,
   category: args.category,
   label: args.label.trim(),
   period: args.dueDate,
   dueDate: args.dueDate,
   expectedAmount: args.expectedAmount,
   currency: args.currency,
+  taxTreatment: args.taxTreatment ?? 'unknown',
   generatedAt: toIsoDate(new Date()),
   notes: args.notes?.trim() || undefined,
 });

@@ -9,6 +9,7 @@ import {
   calculatePropertyFinancials,
   calculatePropertyMetrics,
   calculateCurrentRate,
+  calculateDeductibleOneOffTaxBenefit,
   calculateOwnCapitalInvested,
   calculateTotalDebt,
   classifyMortgage,
@@ -44,6 +45,32 @@ test('own capital is canonical, itemized, and never adds derived totals or down 
   assert.equal(calculateOwnCapitalInvested(ownCapitalProperty({ totalInitialInvestment: 999_999 })).total, 100_000);
 });
 
+test('detailed renovation costs retain legacy acquisition costs without duplicating equivalent fields', () => {
+  const legacyTaxAndRenovation = calculateOwnCapitalInvested(ownCapitalProperty({
+    acquisitionTaxes: 10_000,
+    renovationConservation: 1_000,
+  }));
+  assert.equal(legacyTaxAndRenovation.total, 111_000);
+  const detailedAndLegacyTax = calculateOwnCapitalInvested(ownCapitalProperty({
+    acquisitionTaxes: 10_000,
+    transferTaxAmount: 10_000,
+    renovationConservation: 1_000,
+  }));
+  assert.equal(detailedAndLegacyTax.total, 111_000);
+  const detailedTaxWithLegacyRenovation = calculateOwnCapitalInvested(ownCapitalProperty({
+    acquisitionTaxes: 10_000,
+    transferTaxAmount: 10_000,
+    renovationCosts: 1_000,
+  }));
+  assert.equal(detailedTaxWithLegacyRenovation.total, 111_000);
+  const bothRenovationRepresentations = calculateOwnCapitalInvested(ownCapitalProperty({
+    transferTaxAmount: 10_000,
+    renovationConservation: 1_000,
+    renovationCosts: 1_000,
+  }));
+  assert.equal(bothRenovationRepresentations.total, 111_000);
+});
+
 test('own capital uses an explicit legacy purchase-cash total only when itemized acquisition data is incomplete', () => {
   const legacy = calculateOwnCapitalInvested(ownCapitalProperty({ purchasePrice: 0, totalCashInvestedForPurchase: 42_000 }));
   assert.equal(legacy.status, 'legacy-total');
@@ -61,6 +88,7 @@ test('own capital includes confirmed owner-paid mortgage financing costs exactly
   assert.equal(calculateOwnCapitalInvested({ ...financed, purchasePrice: 0, totalCashInvestedForPurchase: 31_500 }, ownerPaidMortgage).total, 31_500);
 });
 import { calculateRecurringExpensePortfolioSummary } from '../src/common/utils/recurringExpenses';
+import { calculateRecurringExpenseActualTrailing12Months } from '../src/common/utils/recurringExpenses';
 import { getLowMortgageInterestRateWarning, getMortgageFinancialValidationIssues } from '../src/common/utils/financialValidation';
 import {
   calculateOpportunityAnalysis,
@@ -247,6 +275,17 @@ test('dashboard metrics count configured rent only with occupied current active 
   assert.equal(missingLeaseRent, 0);
   assert.equal(inactiveLeaseRent, 0);
   assert.equal(expiredLeaseRent, 0);
+});
+
+test('portfolio rent uses the same current active lease eligibility as property metrics', () => {
+  const occupiedWithoutLease = createProperty({ monthlyRent: 1_300, occupancyStatus: 'occupied', leases: [] });
+  const occupiedWithLease = createProperty({ monthlyRent: 1_300, occupancyStatus: 'occupied', leases: [createLease(1_300)] });
+  assert.equal(calculatePortfolioMetrics([occupiedWithoutLease], []).totalMonthlyRent, 0);
+  assert.equal(calculatePortfolioMetrics([occupiedWithLease], []).totalMonthlyRent, 1_300);
+  const dashboardMonthlyRent = (property: Property) =>
+    calculatePropertyMetrics(property, undefined, 'EUR', { EUR: 1 }).annualRentalIncome / 12;
+  assert.equal(dashboardMonthlyRent(occupiedWithoutLease), calculatePortfolioMetrics([occupiedWithoutLease], []).totalMonthlyRent);
+  assert.equal(dashboardMonthlyRent(occupiedWithLease), calculatePortfolioMetrics([occupiedWithLease], []).totalMonthlyRent);
 });
 
 const createExpense = (
@@ -683,6 +722,7 @@ test('uses one explicit FX snapshot throughout portfolio calculations', () => {
     purchasePrice: 100000,
     monthlyRent: 1000,
     monthlyRentCurrency: 'USD',
+    leases: [createLease(1000, { monthlyRentCurrency: 'USD' })],
     spainEstimatedMarginalTaxRate: 20,
   });
   const mortgage = createMortgage({
@@ -745,6 +785,35 @@ test('sums multiple recurring expenses of the same type', () => {
 
   assert.equal(summary.projectedNext12Months, 500);
   assert.equal(summary.byType.maintenance.projectedNext12Months, 500);
+});
+
+test('trailing actual expense total uses recorded payments and never annualizes last known amount', () => {
+  const expense = {
+    ...createExpense('maintenance', 250),
+    billingFrequency: 'monthly' as const,
+    lastPaymentDate: new Date().toISOString().slice(0, 10),
+    paymentHistory: [],
+  };
+  assert.equal(calculateRecurringExpenseActualTrailing12Months(expense), 0);
+  const paidExpense = {
+    ...expense,
+    paymentHistory: [{ id: 'payment-1', paymentDate: new Date().toISOString().slice(0, 10), coveredPeriod: '', amount: 125 }],
+  };
+  assert.equal(calculateRecurringExpenseActualTrailing12Months(paidExpense), 125);
+  const propertyMetrics = calculatePropertyMetrics(createProperty({ recurringExpenses: [paidExpense] }), undefined, 'EUR', { EUR: 1 });
+  assert.equal(propertyMetrics.actualTrailing12MonthsExpenses, 125);
+  assert.equal(propertyMetrics.actualTrailing12MonthsCoverage, 'unverified');
+});
+
+test('deductible one-off tax benefit runs through the existing jurisdiction tax calculation', () => {
+  const property = createProperty({
+    monthlyRent: 1_000,
+    occupancyStatus: 'occupied',
+    leases: [createLease(1_000)],
+    spainRentalType: 'long-term',
+    spainEstimatedMarginalTaxRate: 20,
+  });
+  assert.ok(calculateDeductibleOneOffTaxBenefit(property, 100) > 0);
 });
 
 test('floors current-period tax at zero when taxable income is negative', () => {

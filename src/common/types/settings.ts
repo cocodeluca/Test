@@ -424,6 +424,8 @@ export interface FxSnapshot {
 }
 
 export interface AppSettings {
+  automaticReconciliationEnabled?: boolean;
+  automaticReconciliationEnabledAt?: string;
   profile: UserProfileSettings;
   taxProfile: UserTaxProfileSettings;
   userMode: UserMode;

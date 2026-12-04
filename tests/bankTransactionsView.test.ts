@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import React from 'react';
-import type { BankTransaction, CashAccount, Property, RentReceivable } from '../src/common/types';
+import type { BankTransaction, CashAccount, Property, RentReceivable, BankTransactionClassificationRule } from '../src/common/types';
 import { createBankConnection, createLinkedCashAccount } from '../src/common/utils/cashAccounts';
 import {
   applyBankTransactionProviderLifecycle,
@@ -84,9 +84,15 @@ const translations: Record<string, string> = {
   'cashAccounts.reconciliationPeriod': 'Period',
   'cashAccounts.reconciliationDueDate': 'Due',
   'cashAccounts.reconciliationExpectedAmount': 'Expected',
+  'cashAccounts.reconciliationReceivedAmount': 'Received',
+  'cashAccounts.reconciliationOutstanding': 'Outstanding',
   'cashAccounts.reconciliationTransactionAmount': 'Transaction',
   'cashAccounts.reconciliationDays': 'days',
   'cashAccounts.reconciliationStatus.suggested': 'Suggested match',
+  'learning.suggestedByRule': 'Suggested by saved rule: Utility rule',
+  'learning.ruleDetails': 'Matching details',
+  'learning.cannotConfirmRule': 'Cannot confirm safely',
+  'learning.noUniqueRentTarget': 'No single eligible rent obligation',
   'cashAccounts.reconciliationTarget.rent-receivable': 'Rent',
   'cashAccounts.reconciliationReason.exact-amount': 'Exact amount',
   'cashAccounts.reconciliationReason.same-currency': 'Same currency',
@@ -96,7 +102,7 @@ const translations: Record<string, string> = {
 
 const t = (key: string) => translations[key] ?? key;
 
-test('unmatched posted debit offers categorization alongside Ignore, while inflow does not', () => {
+test('unmatched posted income and expense offer categorization alongside Ignore', () => {
   const property = { id: 'synthetic-property', name: 'Test Property' } as Property;
   const html = renderToStaticMarkup(React.createElement(BankTransactionsView, {
     transactions: [transaction({ id: 'outgoing', amount: -42, description: 'Electric Utility Direct Debit' }),
@@ -108,8 +114,48 @@ test('unmatched posted debit offers categorization alongside Ignore, while inflo
     onCategorize: () => undefined, onIgnore: () => undefined,
     isSyncing: false, language: 'en', t,
   }));
-  assert.equal((html.match(/cashAccounts\.reconciliationCategorize/g) ?? []).length, 1);
+  assert.equal((html.match(/cashAccounts\.reconciliationCategorize/g) ?? []).length, 2);
   assert.equal((html.match(/>Ignore</g) ?? []).length, 2);
+});
+
+test('rule-based classification suggestions expose a guarded Confirm action and concise explanation', () => {
+  const property = { id: 'synthetic-property', name: 'Test Property' } as Property;
+  const outgoing = transaction({ id: 'rule-outgoing', amount: -42, counterparty: 'Utility Co', description: 'SEPA invoice 987' });
+  const rule: BankTransactionClassificationRule = { id: 'utility-rule', name: 'Utility rule', enabled: true, priority: 10,
+    action: 'classify', counterparty: 'utility co', direction: 'outflow', currency: 'EUR', propertyId: property.id,
+    category: 'ELECTRICITY', recurring: true, createdAt: '2026-01-01', updatedAt: '2026-01-01' };
+  const html = renderToStaticMarkup(React.createElement(BankTransactionsView, {
+    transactions: [outgoing], cashAccounts: [account], reconciliations: [], rules: [rule],
+    reconciliationContext: { properties: [property], rentReceivables: [], rentPayments: [], expenseObligations: [],
+      expensePayments: [], cashAccounts: [account], bankTransactions: [outgoing], bankTransactionRules: [rule] },
+    selectedAccountId: 'all', onSelectedAccountIdChange: () => undefined,
+    onConfirmRuleSuggestion: () => null, onIgnore: () => undefined,
+    isSyncing: false, language: 'en', t,
+  }));
+  assert.match(html, />Confirm</);
+  assert.match(html, /Suggested by saved rule: Utility rule/);
+  assert.match(html, /<details/);
+  const metadataIndex = html.indexOf('priority 10');
+  assert.ok(metadataIndex >= 0 && html.lastIndexOf('<details', metadataIndex) > html.lastIndexOf('</details>', metadataIndex));
+});
+
+test('a rent rule confirmation states whether it creates a payment', () => {
+  const property = { id: 'rent-rule-property', name: 'Central Apartment' } as Property;
+  const receivable: RentReceivable = { id: 'rent-rule-receivable', propertyId: property.id, leaseId: 'rent-rule-lease',
+    period: '2026-09', dueDate: '2026-09-15', expectedAmount: 1450, currency: 'EUR' };
+  const rule: BankTransactionClassificationRule = { id: 'rent-rule', name: 'Tenant rule', enabled: true,
+    priority: 10, action: 'classify', counterparty: 'Tenant transfer', direction: 'inflow', currency: 'EUR',
+    propertyId: property.id, category: 'RENT', recurring: true, createdAt: '2026-01-01', updatedAt: '2026-01-01' };
+  const html = renderToStaticMarkup(React.createElement(BankTransactionsView, {
+    transactions: [transaction()], cashAccounts: [account], reconciliations: [], rules: [rule],
+    reconciliationContext: { properties: [property], rentReceivables: [receivable], rentPayments: [],
+      expenseObligations: [], expensePayments: [], cashAccounts: [account], bankTransactions: [transaction()],
+      bankTransactionRules: [rule], today: new Date('2026-09-16T12:00:00Z') },
+    selectedAccountId: 'all', onSelectedAccountIdChange: () => undefined,
+    onConfirmRuleSuggestion: () => null, onConfirmMatch: () => undefined, onIgnore: () => undefined,
+    isSyncing: false, language: 'en', t,
+  }));
+  assert.match(html, /Confirm · learning.createBankPayment/);
 });
 
 const renderView = (
@@ -257,12 +303,13 @@ test('renders a conservative rent suggestion with explicit confirm and ignore ac
   assert.match(html, /Due: Sep 15, 2026/);
   assert.match(html, /data-reconciliation-amount-details/);
   assert.match(html, /Expected: 1450/);
-  assert.match(html, /Transaction: 1450/);
-  assert.match(html, />Confirm</);
+  assert.match(html, /Received: 1450/);
+  assert.match(html, />Confirm · learning.createBankPayment</);
+  assert.match(html, /learning.selectRentPeriod/);
   assert.match(html, />Ignore</);
 });
 
-test('renders Undo match only for a matched reconciliation', () => {
+test('orphaned reconciliation returns to review without Undo match', () => {
   const html = renderToStaticMarkup(React.createElement(BankTransactionsView, {
     transactions: [transaction()],
     cashAccounts: [account],
@@ -290,8 +337,8 @@ test('renders Undo match only for a matched reconciliation', () => {
     t,
   }));
 
-  assert.match(html, /data-reconciliation-status="matched"/);
-  assert.match(html, />Undo match</);
+  assert.match(html, /data-reconciliation-status="unmatched"/);
+  assert.doesNotMatch(html, />Undo match</);
   assert.doesNotMatch(html, />Confirm</);
 });
 

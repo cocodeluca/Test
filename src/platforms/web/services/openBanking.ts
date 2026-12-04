@@ -122,6 +122,7 @@ export interface ProviderAdapter {
   refreshConnection: (connection: BankConnection, accounts: CashAccount[]) => Promise<ProviderConnectionResult>;
   disconnectConnection: (connection: BankConnection) => Promise<BankConnection>;
   deleteConnection: (connection: BankConnection) => Promise<void>;
+  deleteTestConnectionData: (connection: BankConnection) => Promise<void>;
 }
 
 export const runTransactionsConsentUpdate = async (input: {
@@ -566,6 +567,17 @@ const createMockAdapter = (providerName: OpenBankingProviderName): ProviderAdapt
     });
   },
   async deleteConnection() {},
+  async deleteTestConnectionData(connection) {
+    if (
+      providerName !== 'mock-bank' ||
+      connection.providerName !== 'mock-bank' ||
+      connection.providerEnvironment !== null ||
+      connection.connectionStatus !== 'disconnected'
+    ) {
+      throw new Error('Test cleanup is not available for this provider connection.');
+    }
+    mockTransactionSyncState.delete(connection.id);
+  },
 });
 
 const plaidAdapter: ProviderAdapter = {
@@ -638,6 +650,18 @@ const plaidAdapter: ProviderAdapter = {
   async deleteConnection(connection) {
     await jsonRequest<{ ok: boolean; connectionId: string; deleted: boolean }>(
       '/api/open-banking/connection/delete',
+      {
+        connectionId: connection.id,
+        connectionEnvironment: connection.providerEnvironment,
+      }
+    );
+  },
+  async deleteTestConnectionData(connection) {
+    if ((connection.providerEnvironment ?? 'sandbox') !== 'sandbox') {
+      throw new Error('Sandbox test cleanup is not available for Production connections.');
+    }
+    await jsonRequest<{ ok: boolean; connectionId: string; deleted: boolean }>(
+      '/api/open-banking/sandbox-connection/delete-test-data',
       {
         connectionId: connection.id,
         connectionEnvironment: connection.providerEnvironment,
