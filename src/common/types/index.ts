@@ -87,6 +87,7 @@ export type BankConnectionStatus =
   | 'disconnected';
 
 export interface MortgageBonification {
+  selectionConfirmed?: boolean;
   key: string;
   label: string;
   active: boolean;
@@ -95,6 +96,8 @@ export interface MortgageBonification {
   status: BonificationStatus;
   notes: string | null;
   source?: BonificationSource;
+  feinCategory?: 'contractual' | 'combined-offered';
+  alternativeGroup?: string;
 }
 
 export interface RecurringExpenseScheduleEntry {

@@ -94,8 +94,8 @@ test('uncertain required values block creation while high confidence values are 
     extracted('valuationAmount', 180000, 'needs_user_confirmation'),
   ]);
   const checks = getMortgageImportRequiredChecks(fields);
-  assert.equal(checks.find((check) => check.label === 'Mortgage type and initial rate')?.resolved, false);
-  assert.equal(checks.find((check) => check.label === 'Term or total payments')?.resolved, true);
+  assert.equal(checks.filter((check) => !check.resolved).length, 1);
+  assert.equal(checks.find((check) => check.label.includes('Plazo'))?.resolved, true);
   assert.equal(fields.find((field) => field.field === 'lenderName')?.approved, true);
   assert.equal(fields.find((field) => field.field === 'valuationAmount')?.approved, false);
   assert.doesNotMatch(readFileSync('src/platforms/web/pages/MortgagesPage.tsx', 'utf8'), /field\.field === 'initialRateMonths' \|\| field\.field === 'initialMonthlyPayment' \|\|/);
@@ -105,7 +105,10 @@ test('review summary distinguishes initial and applicable later payment and fold
   const source = readFileSync('src/platforms/web/pages/MortgagesPage.tsx', 'utf8');
   assert.match(source, /Cuota inicial/);
   assert.match(source, /Cuota posterior/);
-  assert.match(source, /applicableLaterScenario \? <div className="mortgage-review-scenario/);
-  assert.match(source, /valuationAmount: 'Tasación del banco'/);
+  assert.match(source, /TIPO POSTERIOR ESTIMADO/);
+  assert.match(source, /La cuota posterior se recalculará al iniciarse ese período/);
+  assert.match(source, /valuationAmount: 'Valor orientativo del inmueble/);
+  assert.match(source, /paymentCount !== termMonthsValue/);
+  assert.doesNotMatch(source, /format\(paymentCount \/ 12\)/);
   assert.match(source, /Otros detalles del documento/);
 });

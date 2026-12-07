@@ -128,6 +128,8 @@ test('maps the Oviedo Banco Sabadell FEIN terms without filling unsigned dates o
   assert.equal(byKey('mortgageStartDate')?.status, 'missing');
   assert.equal(byKey('valuationAmount')?.normalizedValue, 269627.8);
   assert.equal(byKey('valuationAmount')?.status, 'needs_user_confirmation');
+  assert.equal(byKey('scenarioChangeDate')?.normalizedValue, '29 de noviembre de 2027');
+  assert.equal(byKey('initialRateMonths')?.normalizedValue, null);
 
   const draft = applyMortgageDocumentAnalysis(
     analysis,
@@ -138,8 +140,40 @@ test('maps the Oviedo Banco Sabadell FEIN terms without filling unsigned dates o
   assert.equal(draft.mortgageTermMonths, 360);
   assert.equal(draft.monthlyMortgagePayment, 801.85);
   assert.equal(draft.mortgageStartDate, '');
-  assert.equal(draft.valuationAmount, 269627.8);
+  assert.equal(draft.valuationAmount, null);
   assert.equal(draft.activeBonifications.length, 0);
+  const explicitlyConfirmedAnalysis = {
+    ...analysis,
+    extractedFields: analysis.extractedFields.map((field) => field.field === 'valuationAmount'
+      ? { ...field, status: 'found_low_confidence' as const }
+      : field),
+  };
+  const confirmedDraft = applyMortgageDocumentAnalysis(
+    explicitlyConfirmedAnalysis,
+    [],
+    createEmptyMortgage([], { mortgageStartDate: '' })
+  );
+  assert.equal(confirmedDraft.valuationAmount, 269627.8);
+});
+
+test('does not accept an ordinary document word as a mortgage reference', async () => {
+  const file = new File([], 'FEIN ordinary.pdf', { type: 'application/pdf' });
+  const attachment: OpportunityAttachment = { id: 'attachment-reference', name: file.name, type: 'pdf', mimeType: 'application/pdf', url: '', uploadedAt: new Date(0).toISOString() };
+  const analysis = await analyzeMortgageDocument(file, attachment, 'NÃºmero de referencia: ordinario', []);
+  const reference = analysis.extractedFields.find((field) => field.field === 'referenceNumber');
+  assert.equal(reference?.status, 'missing');
+  assert.equal(reference?.normalizedValue, null);
+});
+
+test('a fixed FEIN has no later scenario, while an explicit later scenario shows its duration', async () => {
+  const file = new File([], 'fixed.pdf', { type: 'application/pdf' });
+  const attachment: OpportunityAttachment = { id: 'attachment-fixed', name: file.name, type: 'pdf', mimeType: 'application/pdf', url: '', uploadedAt: new Date(0).toISOString() };
+  const fixed = await analyzeMortgageDocument(file, attachment, 'Tipo de interÃ©s: fijo\nTipo inicial: 2,5 %\nCuota inicial: 700 EUR', []);
+  const later = await analyzeMortgageDocument(file, attachment, 'Periodo inicial: 12 meses\nTipo inicial: 2,5 %\nTipo posterior: 3,2 %\nCuota posterior: 800 EUR', []);
+  assert.equal(fixed.extractedFields.find((field) => field.field === 'baseRate')?.normalizedValue, null);
+  assert.equal(fixed.extractedFields.find((field) => field.field === 'regularMonthlyPayment')?.normalizedValue, null);
+  assert.equal(later.extractedFields.find((field) => field.field === 'initialRateMonths')?.normalizedValue, 12);
+  assert.equal(fixed.extractedFields.find((field) => field.field === 'initialRateMonths')?.normalizedValue, null);
 });
 
 test('keeps unclassified Sabadell FEIN products pending and out of accepted review data', async () => {
@@ -181,9 +215,8 @@ test('keeps unclassified Sabadell FEIN products pending and out of accepted revi
   assert.equal(optional?.approved, false);
   assert.equal(optional?.normalizedValue, null);
   assert.deepEqual(getMortgageImportConfirmationFields(reviewed), [
-    'Initial rate period', 'Base or ongoing rate', 'Ongoing monthly payment',
-    'Individual bonification discounts',
-    'Mandatory products', 'Optional products',
+    'Duración del tipo inicial', 'Tipo de interés posterior o de referencia', 'Cuota posterior',
+    'Descuentos de bonificación', 'Productos obligatorios', 'Productos opcionales',
   ]);
   assert.deepEqual(requirements.map((item) => item.resolved), [true, true, true, false, true, true]);
   assert.equal(requirements.filter((item) => item.resolved).length, requirements.length - 1);

@@ -1,15 +1,20 @@
+import { MortgageBonificationChoices } from '../components/MortgageBonificationChoices';
+import { findEquivalentImportedMortgage, selectMortgageImportProperty } from '../../../common/utils/mortgageImportSafety';
+import { getMortgageLaterScenarioAcrossCaps, updateMortgageBonificationChoice } from '../../../common/utils/mortgageBonifications';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Plus,
   Sparkles,
   ShieldCheck,
+  Percent,
+  Tag,
 } from 'lucide-react';
 import { MortgageForm } from '../components/MortgageForm';
 import { MortgageCard } from '../components/MortgageCard';
 import { PortfolioItemSelect } from '../components/PortfolioItemSelect';
 import { useSettings } from '../context/SettingsContext';
-import { Mortgage, OpportunityAttachment, Property } from '../../../common/types';
+import { Mortgage, MortgageBonification, OpportunityAttachment, Property } from '../../../common/types';
 import {
   analyzeMortgageDocument,
   applyMortgageDocumentAnalysis,
@@ -34,7 +39,6 @@ import {
   appTextStrongClass,
 } from '../styles/dashboardTheme';
 import { getMortgageSelectorLabel, normalizeSelectedMortgageId } from './mortgageSelection';
-import { extractTextFromMortgagePdf } from '../utils/pdfTextExtraction';
 import {
   getConfirmedMortgageImportFields,
   getMortgageImportConfirmationFields,
@@ -65,19 +69,21 @@ const reviewFieldLabels: Partial<Record<ReviewField['field'], string>> = {
   principalAmount: 'Capital del préstamo', currency: 'Moneda', termYears: 'Plazo',
   totalPayments: 'Número de cuotas', repaymentFrequency: 'Frecuencia de pago', initialRate: 'Tipo inicial',
   initialRateMonths: 'Duración del tipo inicial', baseRate: 'Tipo posterior', initialMonthlyPayment: 'Cuota inicial',
-  regularMonthlyPayment: 'Cuota posterior', valuationAmount: 'Tasación del banco', bonificationMax: 'Bonificación máxima',
+  regularMonthlyPayment: 'Cuota posterior', valuationAmount: 'Valor orientativo del inmueble (hipotético)', bonificationMax: 'Bonificación máxima',
   bonificationItems: 'Bonificaciones indicadas', mandatoryProducts: 'Productos indicados como obligatorios',
   optionalProducts: 'Productos indicados como opcionales',
 };
 const getReviewFieldLabel = (field: ReviewField) => reviewFieldLabels[field.field] ?? field.label;
 const getReviewFieldValue = (field: ReviewField, currencyCode?: string) => {
   if (field.normalizedValue === null) return 'No aparece en la FEIN';
+  if (typeof field.normalizedValue === 'number' && !Number.isFinite(field.normalizedValue)) return 'Por confirmar';
   if (Array.isArray(field.normalizedValue)) {
     return field.normalizedValue.map((item) => typeof item === 'string'
       ? item
-      : `${item.label}${item.bonusPoints !== null ? ` — ${item.bonusPoints.toFixed(2)} puntos porcentuales` : ''}`).join('\n');
+      : `${item.label}${typeof item.bonusPoints === 'number' && Number.isFinite(item.bonusPoints) ? ` — ${item.bonusPoints.toFixed(2)} puntos porcentuales` : ''}`).join('\n');
   }
   if (typeof field.normalizedValue === 'boolean') return field.normalizedValue ? 'Sí' : 'No';
+  if (field.field === 'initialRateMonths') return `${field.normalizedValue} meses`;
   const numberValue = typeof field.normalizedValue === 'number' ? field.normalizedValue : null;
   if (field.field === 'principalAmount' || field.field === 'initialMonthlyPayment' || field.field === 'regularMonthlyPayment' || field.field === 'valuationAmount') {
     const amount = typeof field.normalizedValue === 'number'
@@ -119,7 +125,7 @@ const reviewGroups = [
   {
     id: 'other-detected',
     title: 'Otros datos detectados',
-    fields: ['referenceNumber', 'mortgageStartDate', 'collateralAddress', 'valuationAmount'],
+    fields: ['referenceNumber', 'mortgageStartDate', 'scenarioChangeDate', 'collateralAddress', 'valuationAmount'],
   },
   {
     id: 'fees',
@@ -128,14 +134,15 @@ const reviewGroups = [
   },
 ];
 
-const MortgageImportReviewModal: React.FC<{
+export const MortgageImportReviewModal: React.FC<{
   attachment: OpportunityAttachment;
   analysis: MortgageDocumentAnalysis;
   properties: Property[];
+  mortgages?: Mortgage[];
   onBack: () => void;
   onCancel: () => void;
   onCreate: (analysis: MortgageDocumentAnalysis) => void;
-}> = ({ attachment, analysis, properties, onBack, onCancel, onCreate }) => {
+}> = ({ attachment, analysis, properties, mortgages = [], onCancel, onCreate }) => {
   const [fields, setFields] = useState<ReviewField[]>(
     () => initializeMortgageReviewFields(analysis.extractedFields)
   );
@@ -151,12 +158,26 @@ const MortgageImportReviewModal: React.FC<{
   }, [analysis]);
 
   const getField = (fieldKey: ReviewField['field']) => fields.find((field) => field.field === fieldKey);
+  const [bonusChoicesDraft, setBonusChoicesDraft] = useState<MortgageBonification[] | null>(null);
+  const bonusField = getField('bonificationItems');
+  const bonuses = (Array.isArray(bonusField?.normalizedValue) ? bonusField.normalizedValue : []) as MortgageBonification[];
+  const numberField = (key: ReviewField['field']) => { const value = getField(key)?.normalizedValue; return typeof value === 'number' && Number.isFinite(value) ? value : null; };
+  const capField = getField('bonificationMax');
+  const ageCapMatch = capField?.sourceText.normalize('NFD').replace(/[\u0300-\u036f]/g, '').match(/reduccion maxima total posible sera de\s*([\d.,]+)\s*puntos\s+o\s+de\s*([\d.,]+)\s*puntos/i);
+  const scenarioCaps = isMortgageReviewFieldResolved(capField) ? [numberField('bonificationMax')]
+    : ageCapMatch ? [Number(ageCapMatch[1].replace(',', '.')), Number(ageCapMatch[2].replace(',', '.'))] : [null];
+  const later = getMortgageLaterScenarioAcrossCaps(bonusChoicesDraft ?? bonuses, numberField('baseRate'), scenarioCaps);
+  const fmt = (value: number | null) => value === null || !Number.isFinite(value) ? 'Por confirmar' : value.toLocaleString('es-ES', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const isResolved = isMortgageReviewFieldResolved;
   const requiredChecks = getMortgageImportRequiredChecks(fields);
   const unresolvedRequired = requiredChecks.filter((item) => !item.resolved);
-  const canCreateMortgage = unresolvedRequired.length === 0;
-  const hasResolvedTerm = requiredChecks.find((item) => item.label === 'Term or total payments')?.resolved ?? false;
-  const hasResolvedPayment = requiredChecks.find((item) => item.label === 'Monthly payment or payment schedule')?.resolved ?? false;
+  const propertyField = getField('propertyId');
+  const selectedImportProperty = properties.find(property => property.id === propertyField?.normalizedValue);
+  const propertyResolved = Boolean(selectedImportProperty && isResolved(propertyField));
+  const duplicate = findEquivalentImportedMortgage(applyMortgageDocumentAnalysis({ ...analysis, extractedFields: getConfirmedMortgageImportFields(fields) }, properties, createEmptyMortgage([], { propertyId: '' })), mortgages);
+  const canCreateMortgage = unresolvedRequired.length === 0 && propertyResolved && !duplicate && !reviewFieldDraft && !bonusChoicesDraft;
+  const hasResolvedTerm = requiredChecks.find((item) => item.label.toLowerCase().includes('plazo'))?.resolved ?? false;
+  const hasResolvedPayment = requiredChecks.find((item) => item.label.toLowerCase().includes('cuota mensual'))?.resolved ?? false;
 
   const groupedFields = useMemo(
     () =>
@@ -168,14 +189,16 @@ const MortgageImportReviewModal: React.FC<{
   );
 
   const computedMissing = [
-    !isResolved(getField('propertyId')) ? 'Choose and confirm the linked property before creating the mortgage.' : null,
-    !isResolved(getField('lenderName')) ? 'Confirm the lender name.' : null,
-    !isResolved(getField('principalAmount')) ? 'Confirm the initial loan principal.' : null,
-    !isResolved(getField('currency')) ? 'Confirm the loan currency.' : null,
-    !isResolved(getField('interestType')) ? 'Confirm whether the mortgage is fixed, variable, or mixed.' : null,
-    !isResolved(getField('initialRate')) ? 'Confirm the initial interest rate.' : null,
-    !hasResolvedTerm ? 'Confirm either the mortgage term or the total number of payments.' : null,
-    !hasResolvedPayment ? 'Confirm the monthly payment or payment schedule.' : null,
+    !selectedImportProperty ? 'Selecciona un inmueble válido.' : !propertyResolved ? 'Confirma el inmueble propuesto.' : null,
+    duplicate ? 'Ya existe una hipoteca equivalente para este inmueble. Revisa el registro existente; no se creará ni actualizará automáticamente.' : null,
+    reviewFieldDraft || bonusChoicesDraft ? 'Guarda o descarta la revisión pendiente.' : null,
+    !isResolved(getField('lenderName')) ? 'Confirma la entidad prestamista.' : null,
+    !isResolved(getField('principalAmount')) ? 'Confirma el capital inicial del préstamo.' : null,
+    !isResolved(getField('currency')) ? 'Confirma la moneda del préstamo.' : null,
+    !isResolved(getField('interestType')) ? 'Confirma si la hipoteca es fija, variable o mixta.' : null,
+    !isResolved(getField('initialRate')) ? 'Confirma el tipo de interés inicial.' : null,
+    !hasResolvedTerm ? 'Confirma el plazo o el número total de cuotas.' : null,
+    !hasResolvedPayment ? 'Confirma la cuota mensual o el calendario de pagos.' : null,
   ].filter((item): item is string => Boolean(item));
   const requiredFieldKeys = new Set([
     'propertyId', 'lenderName', 'principalAmount', 'interestType',
@@ -203,17 +226,17 @@ const MortgageImportReviewModal: React.FC<{
     if ((field.field === 'termYears' || field.field === 'termMonths' || field.field === 'totalPayments') && hasResolvedTerm) return false;
     if ((field.field === 'initialMonthlyPayment' || field.field === 'regularMonthlyPayment') && hasResolvedPayment && isResolved(field)) return false;
     if ((field.field === 'baseRate' || field.field === 'regularMonthlyPayment') && !applicableLaterScenario) return false;
-    return attentionFieldKeys.has(field.field) && !isResolved(field);
+    return attentionFieldKeys.has(field.field) && !isResolved(field) && !['baseRate', 'regularMonthlyPayment'].includes(field.field);
   });
-  const termYears = getField('termYears')?.normalizedValue;
-  const termMonthsValue = getField('termMonths')?.normalizedValue;
-  const paymentCount = getField('totalPayments')?.normalizedValue;
+  const termYears = numberField('termYears');
+  const termMonthsValue = numberField('termMonths');
+  const paymentCount = numberField('totalPayments');
   const termSummary = typeof termYears === 'number'
-    ? `${new Intl.NumberFormat('es-ES', { maximumFractionDigits: 0 }).format(termYears)} años${typeof paymentCount === 'number' ? ` · ${new Intl.NumberFormat('es-ES').format(paymentCount)} cuotas mensuales` : ''}`
+    ? `${new Intl.NumberFormat('es-ES', { maximumFractionDigits: 0 }).format(termYears)} años${typeof termMonthsValue === 'number' ? ` (${new Intl.NumberFormat('es-ES').format(termMonthsValue)} meses)` : typeof paymentCount === 'number' ? ` (${new Intl.NumberFormat('es-ES').format(paymentCount)} cuotas)` : ''}`
     : typeof termMonthsValue === 'number'
-    ? `${new Intl.NumberFormat('es-ES', { maximumFractionDigits: 0 }).format(termMonthsValue / 12)} años${typeof paymentCount === 'number' ? ` · ${new Intl.NumberFormat('es-ES').format(paymentCount)} cuotas mensuales` : ''}`
+    ? `${new Intl.NumberFormat('es-ES', { maximumFractionDigits: 0 }).format(termMonthsValue / 12)} años (${new Intl.NumberFormat('es-ES').format(termMonthsValue)} meses)${typeof paymentCount === 'number' && paymentCount !== termMonthsValue ? ` · ${new Intl.NumberFormat('es-ES').format(paymentCount)} cuotas` : ''}`
     : typeof paymentCount === 'number'
-    ? `${new Intl.NumberFormat('es-ES', { maximumFractionDigits: 0 }).format(paymentCount / 12)} años · ${new Intl.NumberFormat('es-ES').format(paymentCount)} cuotas mensuales`
+    ? `${new Intl.NumberFormat('es-ES').format(paymentCount)} cuotas`
     : null;
   const loanCurrency = typeof getField('currency')?.normalizedValue === 'string'
     ? String(getField('currency')?.normalizedValue)
@@ -267,11 +290,12 @@ const MortgageImportReviewModal: React.FC<{
   const canApproveField = (field: ReviewField) =>
     field.status !== 'missing' &&
     field.normalizedValue !== null &&
+    (typeof field.normalizedValue !== 'number' || Number.isFinite(field.normalizedValue)) &&
     !(field.status === 'needs_user_confirmation' && /classif/i.test(field.reviewMessage ?? ''));
 
   const createAnalysisPayload = (): MortgageDocumentAnalysis => ({
     ...analysis,
-    extractedFields: getConfirmedMortgageImportFields(fields),
+    extractedFields: getConfirmedMortgageImportFields(fields).filter(field => field.field !== 'bonificationItems').concat(bonusField ? [{ ...bonusField, normalizedValue: bonuses }] : []),
     summary: {
       ...analysis.summary,
       missingInformation: computedMissing,
@@ -286,21 +310,15 @@ const MortgageImportReviewModal: React.FC<{
     if (field.field === 'propertyId') {
       return (
         <select
-          value={typeof field.normalizedValue === 'string' ? field.normalizedValue : ''}
+          value={isResolved(field) && properties.some(property => property.id === field.normalizedValue) ? String(field.normalizedValue) : ''}
           aria-label="Linked property (required)"
           aria-required="true"
           onChange={(event) =>
-            updateField(field.id, {
-              value: properties.find((property) => property.id === event.target.value)?.name ?? '',
-              normalizedValue: event.target.value,
-              approved: event.target.value !== '',
-              confidence: event.target.value ? 'high' : field.confidence,
-              status: event.target.value ? 'found_high_confidence' : 'missing',
-            })
+            updateField(field.id, selectMortgageImportProperty(field, event.target.value, properties))
           }
           className={`${inputClass} mortgage-review-property-select`}
         >
-          <option value="">Select property</option>
+          <option value="">Selecciona el inmueble</option>
           {properties.map((property) => (
             <option key={property.id} value={property.id}>
               {property.name} - {property.city}
@@ -340,10 +358,10 @@ const MortgageImportReviewModal: React.FC<{
           }
           className={inputClass}
         >
-          <option value="">Select type</option>
-          <option value="Fixed">Fixed</option>
+          <option value="">Seleccionar tipo</option>
+          <option value="Fixed">Fijo</option>
           <option value="Variable">Variable</option>
-          <option value="Mixed">Mixed</option>
+          <option value="Mixed">Mixto</option>
         </select>
       );
     }
@@ -364,10 +382,10 @@ const MortgageImportReviewModal: React.FC<{
           }
           className={inputClass}
         >
-          <option value="">Select frequency</option>
-          <option value="monthly">Monthly</option>
-          <option value="quarterly">Quarterly</option>
-          <option value="yearly">Yearly</option>
+          <option value="">Seleccionar frecuencia</option>
+          <option value="monthly">Mensual</option>
+          <option value="quarterly">Trimestral</option>
+          <option value="yearly">Anual</option>
         </select>
       );
     }
@@ -378,7 +396,7 @@ const MortgageImportReviewModal: React.FC<{
           value={
             Array.isArray(field.normalizedValue)
               ? field.normalizedValue
-                  .map((item) => (typeof item === 'string' ? item : `${item.label}${field.field === 'bonificationItems' && item.bonusPoints !== null ? ` — ${item.bonusPoints.toFixed(2)} puntos porcentuales` : ''}`))
+                  .map((item) => (typeof item === 'string' ? item : `${item.label}${field.field === 'bonificationItems' && typeof item.bonusPoints === 'number' && Number.isFinite(item.bonusPoints) ? ` — ${item.bonusPoints.toFixed(2)} puntos porcentuales` : ''}`))
                   .join('\n')
               : field.status === 'needs_user_confirmation' && field.normalizedValue === null
               ? ''
@@ -426,10 +444,10 @@ const MortgageImportReviewModal: React.FC<{
       <input
         type={isNumeric ? 'number' : field.field === 'mortgageStartDate' ? 'date' : 'text'}
         value={
-          field.status === 'missing' && !isNumeric && field.field !== 'mortgageStartDate'
+          isNumeric
+            ? typeof field.normalizedValue === 'number' && Number.isFinite(field.normalizedValue) ? field.normalizedValue : ''
+            : field.status === 'missing' || field.normalizedValue === null
             ? ''
-            : Array.isArray(field.normalizedValue)
-            ? field.value
             : field.value
         }
         onChange={(event) =>
@@ -459,57 +477,49 @@ const MortgageImportReviewModal: React.FC<{
         <div className={`mortgage-import-review-header flex shrink-0 flex-col gap-4 border-b pb-4 sm:pb-5 lg:flex-row lg:items-center lg:justify-between ${appBorderClass}`}>
           <div>
             <p className="text-xs font-semibold uppercase tracking-[0.2em] text-slate-500 dark:text-slate-400">Importación de FEIN</p>
-            <h2 className={`mt-2 text-[1.9rem] font-semibold tracking-tight ${appTextStrongClass}`}>Revisa los datos de la hipoteca</h2>
+            <h2 className={`mt-2 text-[1.9rem] font-semibold tracking-tight ${appTextStrongClass}`}>Revisa la hipoteca</h2>
             <div className="mt-2 flex flex-wrap items-center gap-2">
-              <p className={`max-w-2xl text-sm leading-6 ${appTextMutedClass}`}>Comprueba los datos detectados y confirma los pendientes antes de crear la hipoteca.</p>
+              <p className={`max-w-2xl text-sm leading-6 ${appTextMutedClass}`}>Confirma las condiciones y marca las bonificaciones que cumples.</p>
             </div>
           </div>
           <div className="flex shrink-0 flex-wrap gap-2 lg:justify-end">
-            <button type="button" onClick={onBack} className={`rounded-xl px-4 py-2.5 ${appButtonMutedClass} ${appTextStrongClass}`}>Volver</button>
             <button type="button" onClick={onCancel} className={`rounded-xl px-4 py-2.5 ${appButtonMutedClass} ${appTextMutedClass}`}>Cancelar</button>
-            <button type="button" disabled={!canCreateMortgage} onClick={() => onCreate(createAnalysisPayload())} className={`mortgage-review-create-button ${appButtonPrimaryClass}`}>Crear hipoteca</button>
+            <div className="flex flex-col items-start gap-1"><button type="button" disabled={!canCreateMortgage} onClick={() => onCreate(createAnalysisPayload())} className={`mortgage-review-create-button ${appButtonPrimaryClass}`}>Crear hipoteca</button>{!canCreateMortgage ? <p className="max-w-xs text-xs text-amber-700">Falta: {computedMissing.join(' ')}</p> : null}</div>
           </div>
         </div>
 
         <div className="mortgage-import-review-content mt-4 min-h-0 flex-1 overflow-y-auto overscroll-contain pr-1 sm:mt-5 sm:pr-2">
           <section className="space-y-4">
-            <div className={`${appPanelClass} rounded-[28px] p-5`}>
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <h3 className={`text-lg font-semibold ${appTextStrongClass}`}>Resumen de la hipoteca</h3>
-                <span className={canCreateMortgage ? 'mortgage-review-progress mortgage-review-progress--ready' : 'mortgage-review-progress mortgage-review-progress--pending'}>
-                  {readyRequiredCount} de {requiredChecks.length} requisitos obligatorios completos
-                </span>
-              </div>
-              {canCreateMortgage ? <p className={`mt-2 text-sm ${appTextMutedClass}`}>Los requisitos obligatorios están completos. Aún hay otros datos por revisar.</p> : null}
-              <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                {(['lenderName', 'principalAmount', 'currency', 'interestType', 'initialRate', 'initialMonthlyPayment'] as const)
-                  .map((key) => getField(key))
-                  .filter((field): field is ReviewField => Boolean(field && field.normalizedValue !== null))
-                  .map((field) => <div key={field.id} className={`${appPanelInsetClass} rounded-2xl px-3 py-2`}>
-                    <div className={`text-xs ${appTextMutedClass}`}>{getReviewFieldLabel(field)}</div>
-                    <div className={`mt-1 whitespace-pre-line font-semibold ${appTextStrongClass}`}>{getReviewFieldValue(field, currencySymbol)}</div>
-                  </div>)}
-                {termSummary ? <div className={`${appPanelInsetClass} rounded-2xl px-3 py-2`}>
-                  <div className={`text-xs ${appTextMutedClass}`}>Plazo y pagos</div>
-                  <div className={`mt-1 font-semibold ${appTextStrongClass}`}>{termSummary}</div>
-                </div> : null}
-                {applicableLaterScenario ? <div className="mortgage-review-scenario rounded-2xl border px-3 py-2">
-                  <div className="text-xs font-medium">Escenario/cuota posterior{(!isResolved(getField('baseRate')) || !isResolved(getField('regularMonthlyPayment'))) ? ' · por confirmar' : ''}</div>
-                  <div className="mt-1 font-semibold">
-                    {getField('baseRate')?.normalizedValue != null ? `${getReviewFieldValue(getField('baseRate')!)} de interés` : ''}
-                    {getField('initialRateMonths')?.normalizedValue != null ? ` tras ${getReviewFieldValue(getField('initialRateMonths')!)} de tipo inicial` : ''}
-                    {getField('regularMonthlyPayment')?.normalizedValue != null ? ` · ${getReviewFieldValue(getField('regularMonthlyPayment')!, currencySymbol)} de cuota posterior` : ''}
-                  </div>
-                </div> : null}
-              </div>
-              {getField('propertyId') ? <div className={`mortgage-review-field mortgage-review-required-property mt-4 rounded-[22px] border p-4 ${isResolved(getField('propertyId')) ? statusTone[getField('propertyId')!.status] : 'mortgage-review-field--confirmation'}`}>
-                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                  <div><div className="flex items-center gap-2"><p className={`text-sm font-semibold ${appTextStrongClass}`}>Inmueble vinculado</p><span className="mortgage-review-required-badge">Obligatorio</span></div><p className={`mt-1 text-sm ${appTextMutedClass}`}>Selecciona la propiedad a la que corresponde esta hipoteca.</p></div>
-                  <div className="w-full sm:max-w-sm">{renderFieldInput(getField('propertyId')!)}</div>
-                </div>
-              </div> : null}
+            <div className="fein-property"><label>Inmueble <span aria-hidden="true">*</span></label>{getField('propertyId') ? renderFieldInput(getField('propertyId')!) : null}{selectedImportProperty && !propertyResolved ? <small>Propuesto por el documento: {selectedImportProperty.name}. Selecciónalo para confirmar el vínculo.</small> : null}</div>
+            <div className="fein-summary">
+              <strong>{getField('lenderName')?.value ?? 'Entidad por confirmar'}</strong>
+              <div><small>Préstamo</small><strong>{getField('principalAmount') ? getReviewFieldValue(getField('principalAmount')!, currencySymbol) : 'Por confirmar'}</strong></div>
+              <div><small>Plazo</small><strong>{termSummary ?? 'Por confirmar'}</strong></div>
+              <div><small>Cuota inicial</small><strong>{getField('initialMonthlyPayment') ? getReviewFieldValue(getField('initialMonthlyPayment')!, currencySymbol) : 'Por confirmar'}</strong></div>
             </div>
-            <div className={`${appPanelClass} rounded-[28px] p-5`}>
+            <div className="fein-panels">
+              <section className="fein-panel"><h3><Percent aria-hidden="true" />Tipos de interés</h3>
+                <div className="fein-rate-cards">
+                  <div className="fein-initial"><small>PERÍODO INICIAL</small><strong>{fmt(numberField('initialRate'))} %</strong><p>{numberField('initialRateMonths') !== null ? numberField('initialRateMonths') + ' meses según FEIN' : getField('scenarioChangeDate')?.normalizedValue ? 'Hasta ' + getField('scenarioChangeDate')!.value : 'Duración no indicada · revisar FEIN'}</p></div>
+                  <span aria-hidden="true">→</span>
+                  <div><small>DESPUÉS DEL PERÍODO INICIAL</small><strong>{fmt(numberField('baseRate'))} %</strong><p>Tipo base</p></div>
+                </div>
+                <p className="fein-info">La cuota inicial se mantiene durante este período. Las bonificaciones solo se aplican después.</p>
+                {getField('baseRate')?.normalizedValue != null && !isResolved(getField('baseRate')) ? <label className="fein-confirm"><input type="checkbox" checked={false} onChange={() => updateField(getField('baseRate')!.id, { approved: true, status: 'found_low_confidence' })} /> Confirmar el tipo base posterior detectado en la FEIN</label> : null}
+              </section>
+              <section className="fein-panel"><h3><Tag aria-hidden="true" />Bonificaciones de esta FEIN</h3>
+                <h4>Condiciones contractuales ({bonuses.filter(item => item.feinCategory !== 'combined-offered').length})</h4>
+                <MortgageBonificationChoices items={bonusChoicesDraft ?? bonuses} onChange={(index, item) => {
+                  setBonusChoicesDraft(updateMortgageBonificationChoice(bonusChoicesDraft ?? bonuses, index, item.active));
+                }} />
+                {bonusChoicesDraft ? <div className="fein-bonus-draft-actions"><span>Cambios sin guardar en el borrador de importación</span><button type="button" onClick={() => setBonusChoicesDraft(null)}>Descartar elecciones</button><button type="button" onClick={() => { if (bonusField) updateField(bonusField.id, { normalizedValue: bonusChoicesDraft }); setBonusChoicesDraft(null); }}>Guardar elecciones en el borrador</button></div> : null}
+                {bonuses.some(item => item.feinCategory === 'combined-offered') ? <details className="fein-proposal"><summary>Productos combinados/ofrecidos en la propuesta ({bonuses.filter(item => item.feinCategory === 'combined-offered').length})</summary><p>No confirma contratación ni activa descuentos.</p><ul>{bonuses.filter(item => item.feinCategory === 'combined-offered').map(item => <li key={item.key}>{item.label}</li>)}</ul></details> : null}
+                {getField('bonificationMax')?.reviewMessage ? <p className="fein-footnote">{getField('bonificationMax')!.reviewMessage} Confirma el límite aplicable en el detalle antes de calcular el tipo posterior.</p> : null}
+                <div className="fein-result"><div><small>BONIFICACIÓN ELEGIDA</small><strong>{fmt(later.selected)} / {fmt(numberField('bonificationMax'))} pts máx.</strong>{later.applied !== null && later.selected !== null && later.selected > later.applied ? <small>Se aplica el máximo: {fmt(later.applied)} puntos</small> : null}</div><div><small>TIPO POSTERIOR ESTIMADO</small><strong>{fmt(later.rate)}{later.rate !== null ? ' %' : ''}</strong></div></div>
+                <p className="fein-footnote">{bonuses.some(item => item.available !== false && item.selectionConfirmed === false) ? 'Hay condiciones pendientes de elegir. ' : ''}La cuota posterior se recalculará al iniciarse ese período.</p>
+              </section>
+            </div>
+            {attentionFields.length > 0 ? <div className={`${appPanelClass} rounded-[28px] p-5`}>
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <h3 className={`text-lg font-semibold ${appTextStrongClass}`}>Datos que requieren revisión</h3>
                 {attentionFields.length ? <span className={appTextMutedClass}>{attentionFields.length} campos</span> : null}
@@ -549,8 +559,8 @@ const MortgageImportReviewModal: React.FC<{
                   </div>;
                 })}
               </div> : <p className={`mt-3 text-sm ${appTextMutedClass}`}>No quedan campos adicionales pendientes.</p>}
-            </div>
-            <h3 className={`pt-1 text-lg font-semibold ${appTextStrongClass}`}>Datos secundarios</h3>
+            </div> : null}
+            <details className="fein-secondary"><summary>Revisar datos y condiciones de la FEIN</summary>
             {groupedFields.map((group) =>
               group.items.length > 0 ? (
                 <details
@@ -618,9 +628,9 @@ const MortgageImportReviewModal: React.FC<{
                                   ? field.normalizedValue
                                       .map((item) => (typeof item === 'string' ? item : `${item.label}${field.field === 'bonificationItems' && item.bonusPoints !== null ? ` — ${item.bonusPoints.toFixed(2)} puntos porcentuales` : ''}`))
                                       .join('\n')
-                                  : field.field === 'bonificationMax' && typeof field.normalizedValue === 'number'
+                                  : field.field === 'bonificationMax' && typeof field.normalizedValue === 'number' && Number.isFinite(field.normalizedValue)
                                   ? `${field.normalizedValue.toFixed(2)} pp`
-                                  : String(field.normalizedValue)}
+                                  : typeof field.normalizedValue === 'number' && !Number.isFinite(field.normalizedValue) ? 'Por confirmar' : String(field.normalizedValue)}
                               </p>
                               <p className={`mt-2 font-semibold ${appTextStrongClass}`}>Texto fuente</p>
                               <div className={`mt-1 whitespace-pre-wrap ${appTextMutedClass}`}>
@@ -664,6 +674,7 @@ const MortgageImportReviewModal: React.FC<{
                 </details>
               ) : null
             )}
+            </details>
           </section>
 
           <details className={`${appPanelClass} mt-5 rounded-[28px] p-5`}>
@@ -940,6 +951,7 @@ export const MortgagesPage: React.FC<MortgagesPageProps> = ({
 
     try {
       const attachment = await createAttachmentFromFile(file, detectOpportunityAttachmentType(file));
+      const { extractTextFromMortgagePdf } = await import('../utils/pdfTextExtraction');
       const extractedText = await extractTextFromMortgagePdf(file);
       if (!extractedText.trim()) {
         setImportError(t('mortgagesUi.importOcrRequired'));
@@ -965,6 +977,10 @@ export const MortgagesPage: React.FC<MortgagesPageProps> = ({
       })
     );
 
+    if (!properties.some(property => property.id === mortgage.propertyId) || findEquivalentImportedMortgage(mortgage, mortgages)) {
+      setMutationError('Selecciona un inmueble válido y revisa la posible hipoteca duplicada antes de crear.');
+      return;
+    }
     try {
       onAddMortgage(mortgage);
       setMutationError(null);
@@ -1108,6 +1124,7 @@ export const MortgagesPage: React.FC<MortgagesPageProps> = ({
           attachment={importState.attachment}
           analysis={importState.analysis}
           properties={properties}
+          mortgages={mortgages}
           onBack={() => setImportState(null)}
           onCancel={() => setImportState(null)}
           onCreate={handleCreateFromImport}

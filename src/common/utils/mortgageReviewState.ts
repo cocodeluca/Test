@@ -8,6 +8,9 @@ export const isMortgageReviewFieldResolved = (field?: MortgageReviewedField) => 
   field.status !== 'missing' &&
   field.status !== 'needs_user_confirmation' &&
   field.normalizedValue !== null &&
+  (typeof field.normalizedValue !== 'string' || field.normalizedValue.trim() !== '') &&
+  (typeof field.normalizedValue !== 'number' || Number.isFinite(field.normalizedValue)) &&
+  (!Array.isArray(field.normalizedValue) || field.normalizedValue.every(item => typeof item === 'string' || item.bonusPoints === null || (typeof item.bonusPoints === 'number' && Number.isFinite(item.bonusPoints) && item.bonusPoints >= 0))) &&
   field.value !== 'Missing from document' &&
   field.value !== 'Needs confirmation'
 );
@@ -26,12 +29,12 @@ export const getMortgageImportRequiredChecks = (fields: MortgageReviewedField[])
   const hasResolvedPayment = isMortgageReviewFieldResolved(getField('initialMonthlyPayment')) ||
     isMortgageReviewFieldResolved(getField('regularMonthlyPayment'));
   return [
-    { label: 'Linked property', resolved: isMortgageReviewFieldResolved(getField('propertyId')) },
-    { label: 'Lender name', resolved: isMortgageReviewFieldResolved(getField('lenderName')) },
-    { label: 'Principal amount and currency', resolved: isMortgageReviewFieldResolved(getField('principalAmount')) && isMortgageReviewFieldResolved(getField('currency')) },
-    { label: 'Mortgage type and initial rate', resolved: isMortgageReviewFieldResolved(getField('interestType')) && isMortgageReviewFieldResolved(getField('initialRate')) },
-    { label: 'Term or total payments', resolved: hasResolvedTerm },
-    { label: 'Monthly payment or payment schedule', resolved: hasResolvedPayment },
+    { label: 'Inmueble vinculado', resolved: isMortgageReviewFieldResolved(getField('propertyId')) },
+    { label: 'Entidad prestamista', resolved: isMortgageReviewFieldResolved(getField('lenderName')) },
+    { label: 'Capital y moneda', resolved: isMortgageReviewFieldResolved(getField('principalAmount')) && isMortgageReviewFieldResolved(getField('currency')) },
+    { label: 'Tipo y tipo de interés inicial', resolved: isMortgageReviewFieldResolved(getField('interestType')) && isMortgageReviewFieldResolved(getField('initialRate')) },
+    { label: 'Plazo o número total de cuotas', resolved: hasResolvedTerm },
+    { label: 'Cuota mensual o calendario de pagos', resolved: hasResolvedPayment },
   ];
 };
 
