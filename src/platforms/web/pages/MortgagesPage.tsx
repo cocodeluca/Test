@@ -65,12 +65,12 @@ const reviewFieldLabels: Partial<Record<ReviewField['field'], string>> = {
   principalAmount: 'Capital del préstamo', currency: 'Moneda', termYears: 'Plazo',
   totalPayments: 'Número de cuotas', repaymentFrequency: 'Frecuencia de pago', initialRate: 'Tipo inicial',
   initialRateMonths: 'Duración del tipo inicial', baseRate: 'Tipo posterior', initialMonthlyPayment: 'Cuota inicial',
-  regularMonthlyPayment: 'Cuota posterior', valuationAmount: 'Valor de tasación', bonificationMax: 'Bonificación máxima',
+  regularMonthlyPayment: 'Cuota posterior', valuationAmount: 'Tasación del banco', bonificationMax: 'Bonificación máxima',
   bonificationItems: 'Bonificaciones indicadas', mandatoryProducts: 'Productos indicados como obligatorios',
   optionalProducts: 'Productos indicados como opcionales',
 };
 const getReviewFieldLabel = (field: ReviewField) => reviewFieldLabels[field.field] ?? field.label;
-const getReviewFieldValue = (field: ReviewField) => {
+const getReviewFieldValue = (field: ReviewField, currencyCode?: string) => {
   if (field.normalizedValue === null) return 'No aparece en la FEIN';
   if (Array.isArray(field.normalizedValue)) {
     return field.normalizedValue.map((item) => typeof item === 'string'
@@ -83,7 +83,8 @@ const getReviewFieldValue = (field: ReviewField) => {
     const amount = typeof field.normalizedValue === 'number'
       ? new Intl.NumberFormat('es-ES', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(field.normalizedValue)
       : field.value.replace(/\s*EUR\s*$/i, '');
-    return `${amount} ${field.field === 'principalAmount' || field.field === 'valuationAmount' ? '€' : '€/mes'}`;
+    const currency = currencyCode === undefined ? '€' : currencyCode;
+    return `${amount} ${field.field === 'principalAmount' || field.field === 'valuationAmount' ? currency : `${currency}/mes`}`;
   }
   if (field.field.toLowerCase().includes('rate')) {
     const rate = typeof field.normalizedValue === 'number'
@@ -108,12 +109,17 @@ const reviewGroups = [
   {
     id: 'identity',
     title: 'Datos de la hipoteca',
-    fields: ['lenderName', 'referenceNumber', 'interestType', 'mortgageStartDate', 'collateralAddress'],
+    fields: ['lenderName', 'interestType'],
   },
   {
     id: 'economics',
     title: 'Importes y condiciones',
-    fields: ['principalAmount', 'currency', 'termYears', 'totalPayments', 'repaymentFrequency', 'initialRate', 'initialRateMonths', 'baseRate', 'initialMonthlyPayment', 'regularMonthlyPayment', 'valuationAmount'],
+    fields: ['principalAmount', 'currency', 'termYears', 'termMonths', 'totalPayments', 'repaymentFrequency', 'initialRate', 'initialRateMonths', 'baseRate', 'initialMonthlyPayment', 'regularMonthlyPayment'],
+  },
+  {
+    id: 'other-detected',
+    title: 'Otros datos detectados',
+    fields: ['referenceNumber', 'mortgageStartDate', 'collateralAddress', 'valuationAmount'],
   },
   {
     id: 'fees',
@@ -165,7 +171,9 @@ const MortgageImportReviewModal: React.FC<{
     !isResolved(getField('propertyId')) ? 'Choose and confirm the linked property before creating the mortgage.' : null,
     !isResolved(getField('lenderName')) ? 'Confirm the lender name.' : null,
     !isResolved(getField('principalAmount')) ? 'Confirm the initial loan principal.' : null,
+    !isResolved(getField('currency')) ? 'Confirm the loan currency.' : null,
     !isResolved(getField('interestType')) ? 'Confirm whether the mortgage is fixed, variable, or mixed.' : null,
+    !isResolved(getField('initialRate')) ? 'Confirm the initial interest rate.' : null,
     !hasResolvedTerm ? 'Confirm either the mortgage term or the total number of payments.' : null,
     !hasResolvedPayment ? 'Confirm the monthly payment or payment schedule.' : null,
   ].filter((item): item is string => Boolean(item));
@@ -184,20 +192,33 @@ const MortgageImportReviewModal: React.FC<{
       message: field.reviewMessage || (field.status === 'missing' ? 'Not found in the document.' : `Confirm the detected ${field.label.toLowerCase()}.`),
     }));
   const readyRequiredCount = requiredChecks.filter((item) => item.resolved).length;
-  const attentionFields = fields.filter((field) =>
-    field.field !== 'propertyId' &&
-    field.field !== 'mortgageStartDate' &&
-    (!(field.field === 'termYears' || field.field === 'totalPayments') || !hasResolvedTerm) &&
-    (field.field === 'initialRateMonths' || field.field === 'initialMonthlyPayment' || field.status === 'missing' || field.status === 'needs_user_confirmation' ||
-      (field.status === 'found_low_confidence' && !isResolved(field)))
-  );
+  const applicableLaterScenario = getField('baseRate')?.normalizedValue != null || getField('regularMonthlyPayment')?.normalizedValue != null;
+  const attentionFieldKeys = new Set<ReviewField['field']>([
+    'lenderName', 'principalAmount', 'currency', 'interestType', 'initialRate',
+    'termYears', 'termMonths', 'totalPayments', 'initialMonthlyPayment',
+    'regularMonthlyPayment', 'baseRate',
+  ]);
+  const attentionFields = fields.filter((field) => {
+    if (field.field === 'propertyId') return false;
+    if ((field.field === 'termYears' || field.field === 'termMonths' || field.field === 'totalPayments') && hasResolvedTerm) return false;
+    if ((field.field === 'initialMonthlyPayment' || field.field === 'regularMonthlyPayment') && hasResolvedPayment && isResolved(field)) return false;
+    if ((field.field === 'baseRate' || field.field === 'regularMonthlyPayment') && !applicableLaterScenario) return false;
+    return attentionFieldKeys.has(field.field) && !isResolved(field);
+  });
   const termYears = getField('termYears')?.normalizedValue;
+  const termMonthsValue = getField('termMonths')?.normalizedValue;
   const paymentCount = getField('totalPayments')?.normalizedValue;
   const termSummary = typeof termYears === 'number'
     ? `${new Intl.NumberFormat('es-ES', { maximumFractionDigits: 0 }).format(termYears)} años${typeof paymentCount === 'number' ? ` · ${new Intl.NumberFormat('es-ES').format(paymentCount)} cuotas mensuales` : ''}`
+    : typeof termMonthsValue === 'number'
+    ? `${new Intl.NumberFormat('es-ES', { maximumFractionDigits: 0 }).format(termMonthsValue / 12)} años${typeof paymentCount === 'number' ? ` · ${new Intl.NumberFormat('es-ES').format(paymentCount)} cuotas mensuales` : ''}`
     : typeof paymentCount === 'number'
     ? `${new Intl.NumberFormat('es-ES', { maximumFractionDigits: 0 }).format(paymentCount / 12)} años · ${new Intl.NumberFormat('es-ES').format(paymentCount)} cuotas mensuales`
     : null;
+  const loanCurrency = typeof getField('currency')?.normalizedValue === 'string'
+    ? String(getField('currency')?.normalizedValue)
+    : '';
+  const currencySymbol = loanCurrency === 'EUR' ? '€' : loanCurrency === 'USD' ? 'US$' : loanCurrency === 'GBP' ? '£' : loanCurrency;
 
   const updateField = (fieldId: string, updates: Partial<ReviewField>) => {
     if (reviewFieldDraft?.id === fieldId) {
@@ -461,22 +482,23 @@ const MortgageImportReviewModal: React.FC<{
               </div>
               {canCreateMortgage ? <p className={`mt-2 text-sm ${appTextMutedClass}`}>Los requisitos obligatorios están completos. Aún hay otros datos por revisar.</p> : null}
               <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                {(['lenderName', 'principalAmount', 'interestType', 'initialRate', 'initialMonthlyPayment'] as const)
+                {(['lenderName', 'principalAmount', 'currency', 'interestType', 'initialRate', 'initialMonthlyPayment'] as const)
                   .map((key) => getField(key))
                   .filter((field): field is ReviewField => Boolean(field && field.normalizedValue !== null))
                   .map((field) => <div key={field.id} className={`${appPanelInsetClass} rounded-2xl px-3 py-2`}>
                     <div className={`text-xs ${appTextMutedClass}`}>{getReviewFieldLabel(field)}</div>
-                    <div className={`mt-1 whitespace-pre-line font-semibold ${appTextStrongClass}`}>{getReviewFieldValue(field)}</div>
+                    <div className={`mt-1 whitespace-pre-line font-semibold ${appTextStrongClass}`}>{getReviewFieldValue(field, currencySymbol)}</div>
                   </div>)}
                 {termSummary ? <div className={`${appPanelInsetClass} rounded-2xl px-3 py-2`}>
                   <div className={`text-xs ${appTextMutedClass}`}>Plazo y pagos</div>
                   <div className={`mt-1 font-semibold ${appTextStrongClass}`}>{termSummary}</div>
                 </div> : null}
-                {(getField('baseRate')?.normalizedValue != null || getField('regularMonthlyPayment')?.normalizedValue != null) ? <div className="mortgage-review-scenario rounded-2xl border px-3 py-2">
-                  <div className="text-xs font-medium">Escenario posterior · requiere confirmación</div>
+                {applicableLaterScenario ? <div className="mortgage-review-scenario rounded-2xl border px-3 py-2">
+                  <div className="text-xs font-medium">Escenario/cuota posterior{(!isResolved(getField('baseRate')) || !isResolved(getField('regularMonthlyPayment'))) ? ' · por confirmar' : ''}</div>
                   <div className="mt-1 font-semibold">
-                    {getField('baseRate')?.normalizedValue != null ? `${getReviewFieldValue(getField('baseRate')!)} de interés` : 'Tipo por confirmar'}
-                    {getField('regularMonthlyPayment')?.normalizedValue != null ? ` · ${getReviewFieldValue(getField('regularMonthlyPayment')!)} de cuota` : ''}
+                    {getField('baseRate')?.normalizedValue != null ? `${getReviewFieldValue(getField('baseRate')!)} de interés` : ''}
+                    {getField('initialRateMonths')?.normalizedValue != null ? ` tras ${getReviewFieldValue(getField('initialRateMonths')!)} de tipo inicial` : ''}
+                    {getField('regularMonthlyPayment')?.normalizedValue != null ? ` · ${getReviewFieldValue(getField('regularMonthlyPayment')!, currencySymbol)} de cuota posterior` : ''}
                   </div>
                 </div> : null}
               </div>
@@ -528,7 +550,7 @@ const MortgageImportReviewModal: React.FC<{
                 })}
               </div> : <p className={`mt-3 text-sm ${appTextMutedClass}`}>No quedan campos adicionales pendientes.</p>}
             </div>
-            <h3 className={`pt-1 text-lg font-semibold ${appTextStrongClass}`}>Resto de los datos extraídos</h3>
+            <h3 className={`pt-1 text-lg font-semibold ${appTextStrongClass}`}>Datos secundarios</h3>
             {groupedFields.map((group) =>
               group.items.length > 0 ? (
                 <details

@@ -21,14 +21,15 @@ export const initializeMortgageReviewFields = (fields: MortgageDocumentExtracted
 export const getMortgageImportRequiredChecks = (fields: MortgageReviewedField[]) => {
   const getField = (key: MortgageDocumentExtractedField['field']) => fields.find((field) => field.field === key);
   const hasResolvedTerm = isMortgageReviewFieldResolved(getField('termYears')) ||
+    isMortgageReviewFieldResolved(getField('termMonths')) ||
     isMortgageReviewFieldResolved(getField('totalPayments'));
   const hasResolvedPayment = isMortgageReviewFieldResolved(getField('initialMonthlyPayment')) ||
     isMortgageReviewFieldResolved(getField('regularMonthlyPayment'));
   return [
     { label: 'Linked property', resolved: isMortgageReviewFieldResolved(getField('propertyId')) },
     { label: 'Lender name', resolved: isMortgageReviewFieldResolved(getField('lenderName')) },
-    { label: 'Principal amount', resolved: isMortgageReviewFieldResolved(getField('principalAmount')) },
-    { label: 'Mortgage type', resolved: isMortgageReviewFieldResolved(getField('interestType')) },
+    { label: 'Principal amount and currency', resolved: isMortgageReviewFieldResolved(getField('principalAmount')) && isMortgageReviewFieldResolved(getField('currency')) },
+    { label: 'Mortgage type and initial rate', resolved: isMortgageReviewFieldResolved(getField('interestType')) && isMortgageReviewFieldResolved(getField('initialRate')) },
     { label: 'Term or total payments', resolved: hasResolvedTerm },
     { label: 'Monthly payment or payment schedule', resolved: hasResolvedPayment },
   ];

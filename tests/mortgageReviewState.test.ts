@@ -2,11 +2,15 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import {
+  getConfirmedMortgageImportFields,
+  getMortgageImportRequiredChecks,
+  initializeMortgageReviewFields,
   getNextMortgageReviewFieldId,
   saveMortgageReviewDraft,
   startMortgageReviewDraft,
   updateMortgageReviewDraft,
 } from '../src/common/utils/mortgageReviewState';
+import type { MortgageDocumentExtractedField } from '../src/common/utils/mortgageDocuments';
 
 type Field = { id: string; value: string; approved: boolean };
 const initialFields: Field[] = [
@@ -54,4 +58,54 @@ test('review controls edit a draft, save it explicitly, and label closing as a d
   assert.match(source, /const cancelFieldReview = \(\) => \{\s*setReviewFieldDraft\(null\);\s*setOpenReviewFieldId\(null\);/);
   assert.match(source, /Cerrar detalle y descartar borrador/);
   assert.match(source, /extractedFields: getConfirmedMortgageImportFields\(fields\)/);
+});
+
+const extracted = (field: MortgageDocumentExtractedField['field'], value: string | number | null, status: MortgageDocumentExtractedField['status'] = 'found_high_confidence'): MortgageDocumentExtractedField => ({
+  id: field,
+  field,
+  label: field,
+  value: value === null ? 'Missing from document' : String(value),
+  normalizedValue: value,
+  confidence: status === 'found_high_confidence' ? 'high' : status === 'found_low_confidence' ? 'low' : 'medium',
+  sourceLabel: 'synthetic-test',
+  sourceSnippet: '',
+  sourceText: '',
+  status,
+  inferred: false,
+});
+
+test('optional FEIN values can be absent without becoming import requirements', () => {
+  const required = initializeMortgageReviewFields([
+    extracted('propertyId', 'property-1'), extracted('lenderName', 'Bank'), extracted('principalAmount', 100000),
+    extracted('currency', 'EUR'), extracted('interestType', 'Fixed'), extracted('initialRate', 2.5),
+    extracted('termYears', 20), extracted('initialMonthlyPayment', 600),
+    extracted('valuationAmount', null, 'missing'), extracted('referenceNumber', null, 'missing'),
+    extracted('mortgageStartDate', null, 'missing'), extracted('bonificationItems', null, 'missing'),
+  ]);
+  assert.equal(getMortgageImportRequiredChecks(required).every((check) => check.resolved), true);
+  assert.deepEqual(getConfirmedMortgageImportFields(required).map((field) => field.field).filter((field) => field === 'valuationAmount'), []);
+});
+
+test('uncertain required values block creation while high confidence values are accepted automatically', () => {
+  const fields = initializeMortgageReviewFields([
+    extracted('propertyId', 'property-1'), extracted('lenderName', 'Bank'), extracted('principalAmount', 100000),
+    extracted('currency', 'EUR'), extracted('interestType', 'Fixed'), extracted('initialRate', 2.5, 'found_low_confidence'),
+    extracted('termMonths', 240), extracted('initialMonthlyPayment', 600),
+    extracted('valuationAmount', 180000, 'needs_user_confirmation'),
+  ]);
+  const checks = getMortgageImportRequiredChecks(fields);
+  assert.equal(checks.find((check) => check.label === 'Mortgage type and initial rate')?.resolved, false);
+  assert.equal(checks.find((check) => check.label === 'Term or total payments')?.resolved, true);
+  assert.equal(fields.find((field) => field.field === 'lenderName')?.approved, true);
+  assert.equal(fields.find((field) => field.field === 'valuationAmount')?.approved, false);
+  assert.doesNotMatch(readFileSync('src/platforms/web/pages/MortgagesPage.tsx', 'utf8'), /field\.field === 'initialRateMonths' \|\| field\.field === 'initialMonthlyPayment' \|\|/);
+});
+
+test('review summary distinguishes initial and applicable later payment and folds appraisal into other data', () => {
+  const source = readFileSync('src/platforms/web/pages/MortgagesPage.tsx', 'utf8');
+  assert.match(source, /Cuota inicial/);
+  assert.match(source, /Cuota posterior/);
+  assert.match(source, /applicableLaterScenario \? <div className="mortgage-review-scenario/);
+  assert.match(source, /valuationAmount: 'Tasación del banco'/);
+  assert.match(source, /Otros detalles del documento/);
 });

@@ -23,6 +23,13 @@ const normalizeTextForMatch = (value: string) =>
 const normalizeLineBreaks = (value: string) =>
   value.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
 
+const normalizeDocumentText = (value: string) =>
+  normalizeLineBreaks(value)
+    .split('\n')
+    .map((line) => normalizeWhitespace(line))
+    .filter(Boolean)
+    .join('\n');
+
 const toFieldStatus = (
   confidence: OpportunityFieldExtractionConfidence,
   status: 'extracted' | 'missing' | 'ambiguous'
@@ -144,6 +151,7 @@ type MortgageImportFieldKey =
   | 'principalAmount'
   | 'currency'
   | 'termYears'
+  | 'termMonths'
   | 'totalPayments'
   | 'repaymentFrequency'
   | 'interestType'
@@ -181,6 +189,51 @@ export interface MortgageDocumentExtractedField {
   inferred: boolean;
   reviewMessage?: string;
 }
+
+export type MortgageReviewedField = MortgageDocumentExtractedField & { approved: boolean };
+
+export const isMortgageReviewFieldResolved = (field?: MortgageReviewedField) => Boolean(
+  field &&
+  field.approved &&
+  field.status !== 'missing' &&
+  field.status !== 'needs_user_confirmation' &&
+  field.normalizedValue !== null &&
+  field.value !== 'Missing from document' &&
+  field.value !== 'Needs confirmation'
+);
+
+export const initializeMortgageReviewFields = (fields: MortgageDocumentExtractedField[]): MortgageReviewedField[] =>
+  fields.map((field) => ({
+    ...field,
+    approved: field.status === 'found_high_confidence',
+  }));
+
+export const getMortgageImportRequiredChecks = (fields: MortgageReviewedField[]) => {
+  const getField = (key: MortgageImportFieldKey) => fields.find((field) => field.field === key);
+  const hasResolvedTerm = isMortgageReviewFieldResolved(getField('termYears')) ||
+    isMortgageReviewFieldResolved(getField('termMonths')) ||
+    isMortgageReviewFieldResolved(getField('totalPayments'));
+  const hasResolvedPayment = isMortgageReviewFieldResolved(getField('initialMonthlyPayment')) ||
+    isMortgageReviewFieldResolved(getField('regularMonthlyPayment'));
+  return [
+    { label: 'Linked property', resolved: isMortgageReviewFieldResolved(getField('propertyId')) },
+    { label: 'Lender name', resolved: isMortgageReviewFieldResolved(getField('lenderName')) },
+    { label: 'Principal amount and currency', resolved: isMortgageReviewFieldResolved(getField('principalAmount')) && isMortgageReviewFieldResolved(getField('currency')) },
+    { label: 'Mortgage type and initial rate', resolved: isMortgageReviewFieldResolved(getField('interestType')) && isMortgageReviewFieldResolved(getField('initialRate')) },
+    { label: 'Term or total payments', resolved: hasResolvedTerm },
+    { label: 'Monthly payment or payment schedule', resolved: hasResolvedPayment },
+  ];
+};
+
+export const getConfirmedMortgageImportFields = (fields: MortgageReviewedField[]): MortgageDocumentExtractedField[] =>
+  fields
+    .filter((field) => isMortgageReviewFieldResolved(field))
+    .map(({ approved: _approved, ...field }) => field);
+
+export const getMortgageImportConfirmationFields = (fields: MortgageReviewedField[]): string[] =>
+  fields
+    .filter((field) => field.status === 'needs_user_confirmation' || (field.status === 'found_low_confidence' && !isMortgageReviewFieldResolved(field)))
+    .map((field) => field.label);
 
 export interface MortgageDocumentAnalysis {
   id: string;
@@ -250,6 +303,7 @@ const fieldLabels: Record<MortgageImportFieldKey, string> = {
   principalAmount: 'Loan principal',
   currency: 'Currency',
   termYears: 'Term in years',
+  termMonths: 'Term in months',
   totalPayments: 'Total number of payments',
   repaymentFrequency: 'Repayment frequency',
   interestType: 'Mortgage type',
@@ -260,10 +314,10 @@ const fieldLabels: Record<MortgageImportFieldKey, string> = {
   regularMonthlyPayment: 'Ongoing monthly payment',
   valuationAmount: 'Valuation amount',
   collateralAddress: 'Collateral / property address',
-  bonificationMax: 'Maximum total bonification',
-  bonificationItems: 'Available bonifications',
+  bonificationMax: 'Maximum total bonification (pp)',
+  bonificationItems: 'Individual bonification discounts',
   mandatoryProducts: 'Mandatory products',
-  optionalProducts: 'Optional bonification products',
+  optionalProducts: 'Optional products',
   mortgageStartDate: 'Mortgage start date',
 };
 
@@ -274,6 +328,7 @@ const reviewFieldOrder: MortgageImportFieldKey[] = [
   'principalAmount',
   'currency',
   'termYears',
+  'termMonths',
   'totalPayments',
   'repaymentFrequency',
   'interestType',
@@ -445,7 +500,7 @@ const buildField = (
   confidence,
   sourceLabel,
   sourceSnippet: normalizeWhitespace(sourceSnippet || value),
-  sourceText: normalizeWhitespace(sourceText || sourceSnippet || value),
+  sourceText: normalizeDocumentText(sourceText || sourceSnippet || value),
   status: toFieldStatus(confidence, status),
   inferred,
   reviewMessage,
@@ -552,6 +607,8 @@ const cleanProductLabel = (value: string) =>
   normalizeWhitespace(
     value
       .replace(/^[•\-–:]+/g, '')
+      .replace(/\s*:\s*(?:obtendra|obtendran|bonificacion).*/i, '')
+      .replace(/^contratacion de (?:cualquiera de las modalidades del )?/i, '')
       .replace(/\b(obligatorio|obligatoria|required|opcional|optional)\b/gi, '')
       .replace(/\bbonificaci[oó]n\b/gi, '')
       .replace(/\b\d+(?:[.,]\d+)?\s*(?:puntos?|pp|%)\b/gi, '')
@@ -562,27 +619,31 @@ const parseBonificationItems = (text: string): {
   mandatoryProducts: string[];
   optionalProducts: string[];
   bonificationMax: number | null;
+  needsProductClassification: boolean;
 } => {
   const normalizedText = normalizeLineBreaks(text);
   const lines = normalizedText
     .split('\n')
     .map((line) => normalizeWhitespace(line))
-    .filter((line) => /(bonific|segu|nomina|tarjeta|alarma|plan de pensiones|domicili)/i.test(line));
+    .filter((line) => /(bonific|segu|nomina|tarjeta|alarma|plan de pensiones|domicili)/i.test(line) && !/maxim[oa]/i.test(line) && !/^(?:tipo de interes|importe total|interes fijo|bonificaciones acumulativas)/i.test(line));
 
   const bonificationItems: MortgageBonification[] = [];
   const mandatoryProducts: string[] = [];
   const optionalProducts: string[] = [];
+  const classifications = new Map<string, 'mandatory' | 'optional' | 'unclear'>();
 
   lines.forEach((line, index) => {
-    const label = cleanProductLabel(line);
-    if (!label) {
+    const bonusMatch = line.match(/(\d+(?:[.,]\d+)?)\s*(?:puntos?|pp|%)/i);
+    const bonusPoints = bonusMatch ? parseLocalizedNumber(bonusMatch[1]) : null;
+    const productSource = line.split(/\s*:\s*/)[0].split(/\s+(?:obtendr[aá]n?|recibir[aá]n?|bonificaci[oó]n)\b/i)[0];
+    const label = cleanProductLabel(productSource);
+    if (!label || bonusPoints === null) {
       return;
     }
 
-    const bonusMatch = line.match(/(\d+(?:[.,]\d+)?)\s*(?:puntos?|pp|%)/i);
-    const bonusPoints = bonusMatch ? parseLocalizedNumber(bonusMatch[1]) : null;
     const isMandatory = /\b(obligatorio|obligatoria|required)\b/i.test(line);
-    const isOptional = /\b(opcional|optional|bonifica|bonificable)\b/i.test(line) || bonusPoints !== null;
+    const isOptional = /\b(opcional|optional)\b/i.test(line);
+    const hasDiscount = bonusPoints !== null;
 
     if (isMandatory) {
       mandatoryProducts.push(label);
@@ -590,22 +651,31 @@ const parseBonificationItems = (text: string): {
       optionalProducts.push(label);
     }
 
-    if (bonusPoints !== null || isOptional) {
-      bonificationItems.push({
-        key: `imported-bonification-${index + 1}`,
-        label,
-        active: false,
-        available: true,
-        bonusPoints,
-        status: 'inactive',
-        notes: null,
-        source: 'fein',
-      });
+    if (hasDiscount) {
+      classifications.set(label.toLowerCase(), isMandatory ? 'mandatory' : isOptional ? 'optional' : 'unclear');
+      if (!bonificationItems.some((item) => item.label.toLowerCase() === label.toLowerCase())) {
+        bonificationItems.push({
+          key: `imported-bonification-${index + 1}`,
+          label,
+          active: false,
+          available: true,
+          bonusPoints,
+          status: 'inactive',
+          notes: null,
+          source: 'fein',
+        });
+      }
     }
   });
 
+  const needsProductClassification = bonificationItems.some(
+    (item) => classifications.get(item.label.toLowerCase()) === 'unclear'
+  );
+
   const maxBonificationMatch = normalizedText.match(
-    /bonificaci[oó]n(?:\s+total)?(?:\s+m[aá]xima)?[^.\n\r]{0,40}(\d+(?:[.,]\d+)?)\s*(?:puntos?|pp|%)/i
+    /hasta un maximo de\s*\+?(\d+(?:[.,]\d+)?)\s*(?:puntos?|pp|%)/i
+  ) ?? normalizedText.match(
+    /bonificacion maxima[^.\n\r]{0,60}(\d+(?:[.,]\d+)?)\s*(?:puntos?|pp|%)/i
   );
   const bonificationMax =
     maxBonificationMatch !== null
@@ -617,6 +687,7 @@ const parseBonificationItems = (text: string): {
     mandatoryProducts: dedupeStrings(mandatoryProducts),
     optionalProducts: dedupeStrings(optionalProducts),
     bonificationMax,
+    needsProductClassification,
   };
 };
 
@@ -626,12 +697,19 @@ export const analyzeMortgageDocument = async (
   extractedText: string,
   properties: Property[]
 ): Promise<MortgageDocumentAnalysis> => {
-  const normalizedText = normalizeWhitespace(normalizeLineBreaks(extractedText));
+  const normalizedText = normalizeDocumentText(extractedText)
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
   const parserProfile = detectParserProfile(normalizedText, file.name);
   const sections = extractSections(normalizedText);
   const fields = new Map<MortgageImportFieldKey, MortgageDocumentExtractedField>();
   const rawExtractedFields = new Map<MortgageImportFieldKey, RawExtractionHit>();
-  const propertyMatch = detectPropertyMatch(normalizedText, properties);
+  const collateralLocations = dedupeStrings(
+    Array.from(normalizedText.matchAll(/hipoteca sobre la finca situada en\s+([\s\S]{10,240}?)\s+por un importe de\s+[\d.,]+\s*eur/gi),
+      (match) => match[1])
+  );
+  const hasMultipleCollateralLocations = collateralLocations.length > 1;
+  const propertyMatch = hasMultipleCollateralLocations ? null : detectPropertyMatch(normalizedText, properties);
 
   const setField = (field: MortgageDocumentExtractedField) => {
     fields.set(field.field, field);
@@ -666,9 +744,10 @@ export const analyzeMortgageDocument = async (
   }
 
   const lenderHit = findSnippetInSections(sections, ['identity', 'full-text'], [
+    /\b(Banco de Sabadell,\s*S\.A\.|Banco de Sabadell|Banco Sabadell)\b/i,
     /(?:prestamista|entidad|banco|bank|lender)\s*[:\-]?\s*([A-ZÁÉÍÓÚÑ][^\n\r,:]{2,90})/i,
     /(?:prestamista|entidad)\s*(?:\n|\r\n?)\s*([^\n\r]{3,120})/i,
-    /\b(Cajasur Banco,\s*S\.A\.U\.|Cajasur Banco|CaixaBank,\s*S\.A\.|CaixaBank|Banco Santander,\s*S\.A\.|Banco Santander|BBVA,\s*S\.A\.|BBVA)\b/i,
+    /\b(Cajasur Banco,\s*S\.A\.U\.|Cajasur Banco|CaixaBank,\s*S\.A\.|CaixaBank|Banco Santander,\s*S\.A\.|Banco Santander|Banco de Sabadell,\s*S\.A\.|Banco de Sabadell|BBVA,\s*S\.A\.|BBVA)\b/i,
     /\b(CaixaBank|Banco Santander|BBVA|Banco Sabadell|ING|Kutxabank|Unicaja|Abanca|Cajamar|EVO Banco)\b/i,
   ]);
   registerRawHit('lenderName', lenderHit);
@@ -686,6 +765,7 @@ export const analyzeMortgageDocument = async (
   }
 
   const principalHit = findSnippetInSections(sections, ['loan', 'payments', 'full-text'], [
+    /importe y moneda del prestamo por conceder\s*[:\-]?\s*([\d.,]+\s*(?:eur|euros?))/i,
     /(?:importe total del prestamo|capital del prestamo|importe del prestamo|principal amount|capital concedido)\s*[:\-]?\s*([€$£]?\s?[\d.,]+)/i,
     /(?:importe total del prestamo|capital del prestamo|importe del prestamo|capital concedido)[^.\n\r]{0,40}([0-9][\d.,]*\s*(?:euro|euros|eur|€))/i,
     /\b([0-9]{1,3}(?:\.[0-9]{3})*,[0-9]{2}\s*(?:euro|euros|eur|€))\b/i,
@@ -700,7 +780,8 @@ export const analyzeMortgageDocument = async (
   ]);
   registerRawHit('currency', currencyHit);
   if (currencyHit) {
-    setField(buildField('currency', currencyHit.value, normalizeCurrency(currencyHit.value), principalHit ? 'high' : 'medium', currencyHit.sourceLabel, currencyHit.snippet, currencyHit.sourceText, 'extracted', Boolean(principalHit && !/eur|usd|ars/i.test(currencyHit.value))));
+    const normalizedCurrency = normalizeCurrency(currencyHit.value);
+    setField(buildField('currency', normalizedCurrency, normalizedCurrency, principalHit ? 'high' : 'medium', currencyHit.sourceLabel, currencyHit.snippet, currencyHit.sourceText, 'extracted', Boolean(principalHit && !/eur|usd|ars/i.test(currencyHit.value))));
   }
 
   const termYearsHit = findSnippetInSections(sections, ['loan', 'payments', 'full-text'], [
@@ -711,39 +792,56 @@ export const analyzeMortgageDocument = async (
     setField(buildField('termYears', termYearsHit.value, parseLocalizedNumber(termYearsHit.value), 'high', termYearsHit.sourceLabel, termYearsHit.snippet, termYearsHit.sourceText, 'extracted'));
   }
 
+  const termMonthsHit = findSnippetInSections(sections, ['loan', 'payments', 'full-text'], [
+    /duracion del prestamo\s*[:\-]?\s*(\d{1,3})\s*meses/i,
+    /(?:plazo en meses|duracion en meses)\s*[:\-]?\s*(\d{1,3})/i,
+    /(?:plazo(?: del prestamo)?|duracion)(?: total)?\s*[:\-]?\s*(\d{1,3})\s*meses/i,
+    /(?:plazo|duracion)[^\n]{0,45}\b(\d{1,3})\s*meses/i,
+  ]);
+  registerRawHit('termMonths', termMonthsHit);
+  if (termMonthsHit) {
+    setField(buildField('termMonths', termMonthsHit.value, parseLocalizedNumber(termMonthsHit.value), 'high', termMonthsHit.sourceLabel, termMonthsHit.snippet, termMonthsHit.sourceText, 'extracted'));
+  }
+
   const totalPaymentsHit = findSnippetInSections(sections, ['loan', 'payments', 'full-text'], [
-    /(?:numero total de cuotas|n[uú]mero total de pagos|total payments|total de cuotas)\s*[:\-]?\s*(\d{1,4})/i,
+    /(?:numero total de cuotas|numero de pagos|n[uú]mero total de pagos|total payments|total de cuotas)\s*[:\-]?\s*(\d{1,4})/i,
   ]);
   registerRawHit('totalPayments', totalPaymentsHit);
   if (totalPaymentsHit) {
     setField(buildField('totalPayments', totalPaymentsHit.value, parseLocalizedNumber(totalPaymentsHit.value), 'high', totalPaymentsHit.sourceLabel, totalPaymentsHit.snippet, totalPaymentsHit.sourceText, 'extracted'));
-  } else if (termYearsHit) {
-    const impliedPayments = parseLocalizedNumber(termYearsHit.value) * 12;
-    setField(buildField('totalPayments', String(impliedPayments), impliedPayments, 'medium', termYearsHit.sourceLabel, termYearsHit.snippet, termYearsHit.sourceText, 'ambiguous', true, 'Assumed monthly repayment frequency from term length'));
   }
 
   const repaymentHit = findSnippetInSections(sections, ['payments', 'loan', 'full-text'], [
-    /(?:frecuencia de los pagos|frecuencia de pago|repayment frequency)\s*[:\-]?\s*([a-záéíóúñ ]{4,40})/i,
+    /(?:periodicidad(?: de reembolso)?|frecuencia de los pagos|frecuencia de pago|frecuencia|repayment frequency)\s*[:\-]?\s*(mensual|trimestral|semestral|semanal|anual)(?:es)?\b/i,
     /(?:cuotas?|pagos?)\s+(mensuales|mensual|semanales|trimestrales|anuales)/i,
   ]);
   registerRawHit('repaymentFrequency', repaymentHit);
   if (repaymentHit) {
-    setField(buildField('repaymentFrequency', repaymentHit.value, normalizeWhitespace(repaymentHit.value).toLowerCase(), 'high', repaymentHit.sourceLabel, repaymentHit.snippet, repaymentHit.sourceText, 'extracted'));
-  } else if (parserProfile === 'spanish-fein') {
-    setField(buildField('repaymentFrequency', 'monthly', 'monthly', 'medium', 'Spanish FEIN profile', 'Cuotas mensuales assumed from FEIN profile', 'Cuotas mensuales assumed from FEIN profile', 'ambiguous', true, 'Needs confirmation if the repayment schedule is not monthly'));
+    const frequency = normalizeTextForMatch(repaymentHit.value);
+    const normalizedFrequency = frequency.startsWith('mensual') ? 'monthly' : frequency.startsWith('trimestral') ? 'quarterly' : frequency.startsWith('semestral') ? 'semiannual' : frequency.startsWith('semanal') ? 'weekly' : 'yearly';
+    setField(buildField('repaymentFrequency', repaymentHit.value, normalizedFrequency, 'high', repaymentHit.sourceLabel, repaymentHit.snippet, repaymentHit.sourceText, 'extracted'));
   }
 
   const interestTypeHit = findSnippetInSections(sections, ['rates', 'loan', 'full-text'], [
+    /clase de tipo de interes aplicable\s*[:\-]?\s*((?:fijo|variable|mixto)(?:\s+bonificable)?)/i,
     /(?:tipo de prestamo|tipo de interes|modalidad)\s*[:\-]?\s*((?:fijo|variable|mixto|fixed|variable|mixed)[^\n\r.]*)/i,
   ]);
   registerRawHit('interestType', interestTypeHit);
-  const interestTypeInference = inferInterestType(interestTypeHit?.value ?? normalizedText);
+  const interestTypeInference = interestTypeHit
+    ? inferInterestType(interestTypeHit.value)
+    : parserProfile === 'generic-mortgage'
+      ? inferInterestType(normalizedText)
+      : { fixedOrVariable: 'fixed' as Mortgage['fixedOrVariable'], mortgageType: '' };
   if (interestTypeHit || interestTypeInference.mortgageType) {
-    setField(buildField('interestType', interestTypeHit?.value ?? interestTypeInference.mortgageType, interestTypeHit?.value ?? interestTypeInference.mortgageType, interestTypeHit ? 'high' : 'medium', interestTypeHit?.sourceLabel ?? 'Document inference', interestTypeHit?.snippet ?? interestTypeInference.mortgageType, interestTypeHit?.sourceText ?? normalizedText, interestTypeHit ? 'extracted' : 'ambiguous', !interestTypeHit));
+    setField(buildField('interestType', interestTypeHit?.value ?? interestTypeInference.mortgageType, interestTypeInference.mortgageType, interestTypeHit ? 'high' : 'medium', interestTypeHit?.sourceLabel ?? 'Document inference', interestTypeHit?.snippet ?? interestTypeInference.mortgageType, interestTypeHit?.sourceText ?? normalizedText, interestTypeHit ? 'extracted' : 'ambiguous', !interestTypeHit));
   }
 
   const initialRateHit = findSnippetInSections(sections, ['rates', 'payments', 'full-text'], [
-    /(?:tipo inicial|tipo deudor fijo inicial|interes inicial|tin inicial|initial rate)\s*[:\-]?\s*([\d.,]+)\s*%/i,
+    /interes fijo inicial del\s*(\d+(?:[.,]\d+)?)\s*(?:%|por ciento)/i,
+    /tipo de interes fijo inicial[\s\S]{0,80}?(\d+(?:[.,]\d+)?)\s*(?:%|por ciento)/i,
+    /tipo de interes fijo inicial[^\n]{0,50}?(\d+(?:[.,]\d+)?)\s*(?:%|por ciento)/i,
+    /tipo de interes del primer periodo[^\n]{0,100}?(\d+(?:[.,]\d+)?)\s*(?:%|por ciento)/i,
+    /(?:tipo inicial|tipo deudor fijo inicial|interes inicial|tin inicial|tipo de interes nominal anual durante el periodo inicial|tipo deudor durante el periodo inicial|initial rate)\s*[:\-]?\s*([\d.,]+)\s*%/i,
     /(?:durante(?:\s+el)?\s+periodo inicial[^.\n\r]{0,50})([\d.,]+)\s*%/i,
   ]);
   registerRawHit('initialRate', initialRateHit);
@@ -758,11 +856,12 @@ export const analyzeMortgageDocument = async (
   registerRawHit('initialRateMonths', initialRateMonthsHit);
   if (initialRateMonthsHit) {
     setField(buildField('initialRateMonths', initialRateMonthsHit.value, parseLocalizedNumber(initialRateMonthsHit.value), 'high', initialRateMonthsHit.sourceLabel, initialRateMonthsHit.snippet, initialRateMonthsHit.sourceText, 'extracted'));
-  } else if (initialRateHit) {
-    setField(buildField('initialRateMonths', '12', 12, 'medium', initialRateHit.sourceLabel, initialRateHit.snippet, initialRateHit.sourceText, 'ambiguous', true, 'Initial rate period inferred as 12 months because no explicit duration was found'));
   }
 
   const baseRateHit = findSnippetInSections(sections, ['rates', 'full-text'], [
+    /tipo de interes nominal anual a partir del[^\n]{0,45}?([\d.,]+)\s*%/i,
+    /tipo de interes fijo sin bonificacion[^\n]{0,60}?(\d+(?:[.,]\d+)?)\s*(?:%|por ciento)/i,
+    /tipo fijo maximo[^\n]{0,60}?(\d+(?:[.,]\d+)?)\s*(?:%|por ciento)/i,
     /(?:tipo deudor variable|tipo aplicable despu[eé]s|tipo tras el periodo inicial|tipo de inter[eé]s variable|base rate)\s*[:\-]?\s*([\d.,]+)\s*%/i,
     /(?:euribor[^.\n\r]{0,40}\+\s*[\d.,]+|[\d.,]+\s*%\s+despu[eé]s\s+del\s+periodo\s+inicial)/i,
   ]);
@@ -770,11 +869,13 @@ export const analyzeMortgageDocument = async (
   if (baseRateHit) {
     const numericMatch = baseRateHit.value.match(/(\d+(?:[.,]\d+)?)/);
     const normalizedValue = numericMatch ? parseLocalizedNumber(numericMatch[1]) : baseRateHit.value;
-    setField(buildField('baseRate', baseRateHit.value, normalizedValue, typeof normalizedValue === 'number' ? 'high' : 'medium', baseRateHit.sourceLabel, baseRateHit.snippet, baseRateHit.sourceText, typeof normalizedValue === 'number' ? 'extracted' : 'ambiguous'));
+    const maximumRateScenario = normalizeTextForMatch(baseRateHit.snippet).includes('sin bonificacion') || normalizeTextForMatch(baseRateHit.snippet).includes('tipo fijo maximo');
+    setField(buildField('baseRate', baseRateHit.value, normalizedValue, typeof normalizedValue === 'number' && !maximumRateScenario ? 'high' : 'medium', baseRateHit.sourceLabel, baseRateHit.snippet, baseRateHit.sourceText, typeof normalizedValue === 'number' && !maximumRateScenario ? 'extracted' : 'ambiguous', false, maximumRateScenario ? 'This is the maximum rate without bonifications; confirm the rate that applies to this mortgage' : undefined));
   }
 
   const initialPaymentHit = findSnippetInSections(sections, ['payments', 'rates', 'full-text'], [
-    /(?:importe de cada cuota durante el periodo inicial|cuota inicial|primera cuota|initial monthly payment)\s*[:\-]?\s*([€$£]?\s?[\d.,]+)/i,
+    /importe de la cuota inicial[^:\n]{0,60}:\s*([\d.,]+)/i,
+    /(?:importe de cada cuota durante el periodo inicial|cuota mensual durante el periodo inicial|cuota inicial|primera cuota|initial monthly payment)\s*[:\-]?\s*([€$£]?\s?[\d.,]+)/i,
   ]);
   registerRawHit('initialMonthlyPayment', initialPaymentHit);
   if (initialPaymentHit) {
@@ -782,29 +883,37 @@ export const analyzeMortgageDocument = async (
   }
 
   const regularPaymentHit = findSnippetInSections(sections, ['payments', 'rates', 'full-text'], [
-    /(?:importe de cada cuota una vez finalizado el periodo inicial|cuota posterior|cuota despu[eé]s del periodo inicial|regular monthly payment)\s*[:\-]?\s*([€$£]?\s?[\d.,]+)/i,
-    /(?:cuota mensual|importe de cada cuota)\s*[:\-]?\s*([€$£]?\s?[\d.,]+)/i,
+    /cuota con amortizacion de capital calculada con el tipo fijo maximo[\s\S]{0,100}?:\s*([\d.,]+)/i,
+    /importe de la cuota con amortizacion de capital calculada con el tipo fijo maximo[^:]{0,80}:?\s*([\d.,]+)/i,
+    /(?:importe de cada cuota una vez finalizado el periodo inicial|cuota mensual a partir del segundo periodo|cuota mensual a partir del segundo ano|cuota posterior|cuota despu[eé]s del periodo inicial|regular monthly payment)\s*[:\-]?\s*([€$£]?\s?[\d.,]+)/i,
   ]);
   registerRawHit('regularMonthlyPayment', regularPaymentHit);
   if (regularPaymentHit) {
     const sameAsInitial = initialPaymentHit && normalizeWhitespace(initialPaymentHit.value) === normalizeWhitespace(regularPaymentHit.value);
-    setField(buildField('regularMonthlyPayment', regularPaymentHit.value, parseLocalizedNumber(regularPaymentHit.value), sameAsInitial ? 'medium' : 'high', regularPaymentHit.sourceLabel, regularPaymentHit.snippet, regularPaymentHit.sourceText, sameAsInitial ? 'ambiguous' : 'extracted', false, sameAsInitial ? 'Needs confirmation if the same payment applies after the initial period' : undefined));
+    const maximumRateScenario = normalizeTextForMatch(regularPaymentHit.snippet).includes('tipo fijo maximo');
+    const needsConfirmation = Boolean(sameAsInitial || maximumRateScenario);
+    setField(buildField('regularMonthlyPayment', regularPaymentHit.value, parseLocalizedNumber(regularPaymentHit.value), needsConfirmation ? 'medium' : 'high', regularPaymentHit.sourceLabel, regularPaymentHit.snippet, regularPaymentHit.sourceText, needsConfirmation ? 'ambiguous' : 'extracted', false, sameAsInitial ? 'Needs confirmation if the same payment applies after the initial period' : maximumRateScenario ? 'Payment shown for the maximum unbonified rate; confirm the applicable ongoing payment' : undefined));
   }
 
   const valuationHit = findSnippetInSections(sections, ['collateral', 'full-text'], [
+    /valor del inmueble que se ha tomado como hipotesis[\s\S]{0,200}?(\d{1,3}(?:\.\d{3})*,\d{2})\s*eur/i,
     /(?:valor de tasaci[oó]n|importe de tasaci[oó]n|valuation amount)\s*[:\-]?\s*([€$£]?\s?[\d.,]+)/i,
   ]);
   registerRawHit('valuationAmount', valuationHit);
   if (valuationHit) {
-    setField(buildField('valuationAmount', valuationHit.value, parseLocalizedNumber(valuationHit.value), 'high', valuationHit.sourceLabel, valuationHit.snippet, valuationHit.sourceText, 'extracted'));
+    const hypotheticalValue = normalizeTextForMatch(valuationHit.snippet).includes('hipotesis');
+    setField(buildField('valuationAmount', valuationHit.value, parseLocalizedNumber(valuationHit.value), hypotheticalValue ? 'medium' : 'high', valuationHit.sourceLabel, valuationHit.snippet, valuationHit.sourceText, hypotheticalValue ? 'ambiguous' : 'extracted', hypotheticalValue, hypotheticalValue ? 'FEIN uses this as an assumed property value; confirm it is the formal appraisal value' : undefined));
   }
 
   const addressHit = findSnippetInSections(sections, ['collateral', 'identity', 'full-text'], [
-    /(?:direccion del inmueble|domicilio de la garantia|inmueble hipotecado|garantia hipotecaria|collateral address)\s*[:\-]?\s*([^\n\r]{10,160})/i,
+    /hipoteca sobre la finca situada en\s+([\s\S]{10,240}?)\s+por un importe de\s+[\d.,]+\s*eur/i,
+    /(?:direccion del inmueble|domicilio de la garantia|inmueble hipotecado|collateral address)\s*[:\-]?\s*([^\n\r]{10,160})/i,
   ]);
   registerRawHit('collateralAddress', addressHit);
   if (addressHit) {
-    setField(buildField('collateralAddress', addressHit.value, addressHit.value, 'high', addressHit.sourceLabel, addressHit.snippet, addressHit.sourceText, 'extracted'));
+    const collateralAddresses = Array.from(addressHit.sourceText.matchAll(/hipoteca sobre la finca situada en\s+([\s\S]{10,240}?)\s+por un importe de\s+[\d.,]+\s*eur/gi), (match) => normalizeWhitespace(match[1]));
+    const address = collateralAddresses.length ? dedupeStrings(collateralAddresses).join('; ') : addressHit.value;
+    setField(buildField('collateralAddress', address, address, 'high', addressHit.sourceLabel, addressHit.snippet, addressHit.sourceText, 'extracted'));
   }
 
   const startDateHit = findSnippetInSections(sections, ['identity', 'loan', 'full-text'], [
@@ -816,23 +925,36 @@ export const analyzeMortgageDocument = async (
     setField(buildField('mortgageStartDate', normalizedDate || startDateHit.value, normalizedDate || startDateHit.value, normalizedDate ? 'medium' : 'low', startDateHit.sourceLabel, startDateHit.snippet, startDateHit.sourceText, normalizedDate ? 'extracted' : 'ambiguous'));
   }
 
-  const bonificationText = getCombinedSectionContent(sections, ['bonifications', 'rates', 'full-text']);
+  const bonificationHeader = normalizedText.search(/bonificaciones acumulativas, revisables/i);
+  const feinBonificationTail = bonificationHeader >= 0 ? normalizedText.slice(bonificationHeader) : '';
+  const nextFeinSection = feinBonificationTail.search(/\n\s*3\.\s*tipo de interes/i);
+  const bonificationText = bonificationHeader >= 0
+    ? feinBonificationTail.slice(0, nextFeinSection >= 0 ? nextFeinSection : 4000)
+    : getCombinedSectionContent(sections, ['bonifications', 'rates', 'full-text']);
   const bonificationSummary = parseBonificationItems(bonificationText);
   if (bonificationSummary.bonificationItems.length > 0) {
-    setField(buildField('bonificationItems', bonificationSummary.bonificationItems.map((item) => item.label).join(', '), bonificationSummary.bonificationItems, 'medium', 'Bonifications and linked products', bonificationSummary.bonificationItems.map((item) => item.label).join(', '), bonificationText, 'extracted', true, 'Available bonifications were identified, but none were assumed active'));
+    setField(buildField('bonificationItems', bonificationSummary.bonificationItems.map((item) => item.label).join('\n'), bonificationSummary.bonificationItems, 'medium', 'Bonifications and linked products', 'Individual product discounts are shown in percentage points (pp)', bonificationText, 'extracted', false, 'Products with a stated rate discount; no discounts were assumed active'));
   }
-  if (bonificationSummary.mandatoryProducts.length > 0) {
-    setField(buildField('mandatoryProducts', bonificationSummary.mandatoryProducts.join(', '), bonificationSummary.mandatoryProducts, 'medium', 'Bonifications and linked products', bonificationSummary.mandatoryProducts.join(', '), bonificationText, 'extracted'));
-  }
-  if (bonificationSummary.optionalProducts.length > 0) {
-    setField(buildField('optionalProducts', bonificationSummary.optionalProducts.join(', '), bonificationSummary.optionalProducts, 'medium', 'Bonifications and linked products', bonificationSummary.optionalProducts.join(', '), bonificationText, 'extracted'));
+  if (bonificationSummary.bonificationItems.length > 0) {
+    for (const [field, products, category] of [
+      ['mandatoryProducts', bonificationSummary.mandatoryProducts, 'mandatory'] as const,
+      ['optionalProducts', bonificationSummary.optionalProducts, 'optional'] as const,
+    ]) {
+      if (bonificationSummary.needsProductClassification) {
+        const classificationMessage = `The FEIN does not clearly state which rate-discount products are ${category}. Review each product and enter only those explicitly identified as ${category}.`;
+        setField(buildField(field, products.join('\n') || 'Needs confirmation', products.length > 0 ? products : null, 'medium', 'Bonifications and linked products', products.join(', '), bonificationText, 'ambiguous', false, classificationMessage));
+      } else {
+        setField(buildField(field, products.join('\n') || `No ${category} products explicitly listed`, products, 'high', 'Bonifications and linked products', products.join(', '), bonificationText, 'extracted'));
+      }
+    }
   }
   if (bonificationSummary.bonificationMax !== null) {
-    setField(buildField('bonificationMax', String(bonificationSummary.bonificationMax), bonificationSummary.bonificationMax, 'medium', 'Bonifications and linked products', String(bonificationSummary.bonificationMax), bonificationText, 'extracted', true, 'Maximum total bonification is based on the document wording or the sum of listed bonifications'));
+    const hasExplicitMaximum = /hasta un maximo de\s*\+?\d+(?:[.,]\d+)?\s*(?:puntos?|pp|%)/i.test(bonificationText) || /bonificacion maxima[^.\n\r]{0,60}\d+(?:[.,]\d+)?\s*(?:puntos?|pp|%)/i.test(bonificationText);
+    setField(buildField('bonificationMax', String(bonificationSummary.bonificationMax), bonificationSummary.bonificationMax, hasExplicitMaximum ? 'high' : 'medium', 'Bonifications and linked products', `${bonificationSummary.bonificationMax.toFixed(2)} pp`, bonificationText, 'extracted', !hasExplicitMaximum, hasExplicitMaximum ? undefined : 'Maximum is estimated from the sum of listed discounts; confirm it against the FEIN'));
   }
 
   if (propertyMatch?.confidence !== 'high') {
-    setField(propertyMatch ? buildField('propertyId', propertyMatch.propertyName, propertyMatch.propertyId, 'medium', 'Property address match', propertyMatch.address, propertyMatch.address, 'ambiguous', true, 'Address match looks close, but needs confirmation before linking the mortgage') : buildMissingField('propertyId', 'Select the property manually because no strong address match was found'));
+    setField(propertyMatch ? buildField('propertyId', propertyMatch.propertyName, propertyMatch.propertyId, 'medium', 'Property address match', propertyMatch.address, propertyMatch.address, 'ambiguous', true, 'Address match looks close, but needs confirmation before linking the mortgage') : buildMissingField('propertyId', hasMultipleCollateralLocations ? 'Document lists multiple collateral properties; choose the linked property manually' : 'Select the property manually because no strong address match was found'));
   }
 
   reviewFieldOrder.forEach((fieldKey) => {
@@ -894,9 +1016,6 @@ export const analyzeMortgageDocument = async (
         rawValue: rawExtractedFields.get(fieldKey)?.rawValue,
       })),
   };
-
-  console.info('Mortgage FEIN raw extracted fields', debug.rawExtractedFields);
-  console.info('Mortgage FEIN mapped fields', debug.mappedFields);
 
   return {
     id: buildId('mortgage-analysis'),
@@ -984,6 +1103,7 @@ export const applyMortgageDocumentAnalysis = (
   const principalAmount = getField('principalAmount');
   const currency = getField('currency');
   const termYears = getField('termYears');
+  const termMonths = getField('termMonths');
   const totalPayments = getField('totalPayments');
   const repaymentFrequency = getField('repaymentFrequency');
   const interestType = getField('interestType');
@@ -1018,6 +1138,8 @@ export const applyMortgageDocumentAnalysis = (
   const totalMonths =
     typeof totalPayments?.normalizedValue === 'number'
       ? totalPayments.normalizedValue
+      : typeof termMonths?.normalizedValue === 'number'
+      ? termMonths.normalizedValue
       : typeof termYears?.normalizedValue === 'number'
       ? termYears.normalizedValue * 12
       : base.mortgageTermMonths;
