@@ -41,7 +41,7 @@ import {
 } from '../styles/dashboardTheme';
 import { getMortgageSelectorLabel, normalizeSelectedMortgageId } from './mortgageSelection';
 import { extractTextFromMortgagePdf } from '../utils/pdfTextExtraction';
-import { getNextMortgageReviewFieldId, updateOpenMortgageReviewGroups } from '../../../common/utils/mortgageReviewState';
+import { getNextMortgageReviewFieldId, saveMortgageReviewDraft, startMortgageReviewDraft, updateMortgageReviewDraft, updateOpenMortgageReviewGroups } from '../../../common/utils/mortgageReviewState';
 
 interface MortgagesPageProps {
   properties: Property[];
@@ -129,7 +129,7 @@ const MortgageImportReviewModal: React.FC<{
   );
   const [openReviewGroups, setOpenReviewGroups] = useState<string[]>([]);
   const [openReviewFieldId, setOpenReviewFieldId] = useState<string | null>(null);
-  const [reviewFieldSnapshot, setReviewFieldSnapshot] = useState<ReviewField | null>(null);
+  const [reviewFieldDraft, setReviewFieldDraft] = useState<ReviewField | null>(null);
   const [initialRateDurationUnit, setInitialRateDurationUnit] = useState<'meses' | 'años'>('meses');
 
   useEffect(() => {
@@ -194,6 +194,10 @@ const MortgageImportReviewModal: React.FC<{
     : null;
 
   const updateField = (fieldId: string, updates: Partial<ReviewField>) => {
+    if (reviewFieldDraft?.id === fieldId) {
+      setReviewFieldDraft((current) => current ? updateMortgageReviewDraft(current, updates) : current);
+      return;
+    }
     setFields((current) =>
       current.map((field) => {
         if (field.id !== fieldId) {
@@ -208,18 +212,29 @@ const MortgageImportReviewModal: React.FC<{
   };
 
   const openFieldReview = (field: ReviewField) => {
-    setReviewFieldSnapshot(field);
+    setReviewFieldDraft(startMortgageReviewDraft(fields, field.id));
     setOpenReviewFieldId(field.id);
   };
   const cancelFieldReview = () => {
-    if (reviewFieldSnapshot) setFields((current) => current.map((field) => field.id === reviewFieldSnapshot.id ? reviewFieldSnapshot : field));
-    setReviewFieldSnapshot(null);
+    setReviewFieldDraft(null);
     setOpenReviewFieldId(null);
   };
-  const saveFieldReview = (field: ReviewField) => {
-    updateField(field.id, { approved: true, status: field.status === 'missing' ? 'found_low_confidence' : field.status === 'needs_user_confirmation' ? 'found_low_confidence' : field.status, reviewMessage: undefined });
-    setReviewFieldSnapshot(null);
+  const saveFieldReview = () => {
+    if (!reviewFieldDraft) return;
+    const draft = {
+      ...reviewFieldDraft,
+      approved: true,
+      status: reviewFieldDraft.status === 'missing' || reviewFieldDraft.status === 'needs_user_confirmation' ? 'found_low_confidence' as const : reviewFieldDraft.status,
+      reviewMessage: undefined,
+    };
+    setFields((current) => saveMortgageReviewDraft(current, draft));
+    setReviewFieldDraft(null);
     setOpenReviewFieldId(null);
+  };
+
+  const openAnotherFieldReview = (field: ReviewField) => {
+    if (reviewFieldDraft && !window.confirm('¿Descartar el borrador sin guardar y revisar este otro dato?')) return;
+    openFieldReview(field);
   };
 
   const canApproveField = (field: ReviewField) =>
@@ -476,6 +491,7 @@ const MortgageImportReviewModal: React.FC<{
                 {attentionFields.map((field) => {
                   const group = reviewGroups.find((item) => item.fields.includes(field.field));
                   const isOpen = openReviewFieldId === field.id;
+                  const displayedField = isOpen && reviewFieldDraft?.id === field.id ? reviewFieldDraft : field;
                   return <div key={field.id} className={`mortgage-review-attention-row rounded-2xl border px-3 py-3 ${statusTone[field.status]}`}>
                     <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
                       <div className="min-w-0">
@@ -488,20 +504,20 @@ const MortgageImportReviewModal: React.FC<{
                       {group ? <button type="button" aria-expanded={isOpen} onClick={() => {
                         const nextFieldId = getNextMortgageReviewFieldId(openReviewFieldId, field.id);
                         if (nextFieldId === null) cancelFieldReview();
-                        else openFieldReview(field);
-                      }} className={`shrink-0 rounded-xl px-3 py-2 text-sm ${appButtonMutedClass} ${appTextStrongClass}`}>{isOpen ? 'Cerrar detalle' : 'Revisar detalle'}</button> : null}
+                        else openAnotherFieldReview(field);
+                      }} className={`shrink-0 rounded-xl px-3 py-2 text-sm ${appButtonMutedClass} ${appTextStrongClass}`}>{isOpen ? 'Cerrar detalle y descartar borrador' : 'Revisar detalle'}</button> : null}
                     </div>
                     {isOpen ? <div className="mt-3 rounded-xl border border-blue-200 bg-blue-50/50 p-3">
-                      {field.field === 'initialRateMonths' ? <div className="grid gap-3 sm:grid-cols-2">
-                        <label className="text-sm">Duración<input aria-label="Duración del tipo inicial" type="number" min="1" value={typeof field.normalizedValue === 'number' ? initialRateDurationUnit === 'años' ? field.normalizedValue / 12 : field.normalizedValue : ''} onChange={(event) => {
+                      {displayedField.field === 'initialRateMonths' ? <div className="grid gap-3 sm:grid-cols-2">
+                        <label className="text-sm">Duración<input aria-label="Duración del tipo inicial" type="number" min="1" value={typeof displayedField.normalizedValue === 'number' ? initialRateDurationUnit === 'años' ? displayedField.normalizedValue / 12 : displayedField.normalizedValue : ''} onChange={(event) => {
                           const displayedValue = event.target.value === '' ? null : Number(event.target.value);
                           const durationMonths = displayedValue === null ? null : displayedValue * (initialRateDurationUnit === 'años' ? 12 : 1);
-                          updateField(field.id, { value: durationMonths === null ? '' : String(durationMonths), normalizedValue: durationMonths, status: durationMonths !== null ? 'found_high_confidence' : 'missing', approved: durationMonths !== null });
+                          updateField(displayedField.id, { value: durationMonths === null ? '' : String(durationMonths), normalizedValue: durationMonths, status: durationMonths !== null ? 'found_high_confidence' : 'missing', approved: durationMonths !== null });
                         }} className={`${inputClass} mt-1`} /></label>
                         <label className="text-sm">Unidad<select aria-label="Unidad de duración" value={initialRateDurationUnit} onChange={(event) => setInitialRateDurationUnit(event.target.value as 'meses' | 'años')} className={`${inputClass} mt-1`}><option value="meses">meses</option><option value="años">años</option></select></label>
-                      </div> : <div className="mt-1">{renderFieldInput(field)}</div>}
-                      <div className="mt-3 rounded-xl bg-blue-100/70 p-3 text-sm"><strong>Texto de la FEIN</strong><p className="mt-1 whitespace-pre-wrap italic">{field.sourceText || 'No se encontró texto de origen asociado a este dato en la extracción.'}</p></div>
-                      <div className="mt-3 flex justify-end gap-2"><button type="button" onClick={cancelFieldReview} className={`rounded-xl px-3 py-2 text-sm ${appButtonMutedClass}`}>Cancelar</button><button type="button" onClick={() => saveFieldReview(field)} className={`rounded-xl px-3 py-2 text-sm ${appButtonPrimaryClass}`}>Guardar revisión</button></div>
+                      </div> : <div className="mt-1">{renderFieldInput(displayedField)}</div>}
+                      <div className="mt-3 rounded-xl bg-blue-100/70 p-3 text-sm"><strong>Texto de la FEIN</strong><p className="mt-1 whitespace-pre-wrap italic">{displayedField.sourceText || 'No se encontró texto de origen asociado a este dato en la extracción.'}</p></div>
+                      <div className="mt-3 flex justify-end gap-2"><button type="button" onClick={cancelFieldReview} className={`rounded-xl px-3 py-2 text-sm ${appButtonMutedClass}`}>Cancelar</button><button type="button" onClick={saveFieldReview} className={`rounded-xl px-3 py-2 text-sm ${appButtonPrimaryClass}`}>Guardar revisión</button></div>
                     </div> : null}
                   </div>;
                 })}
