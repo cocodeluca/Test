@@ -14,14 +14,8 @@ import {
   analyzeMortgageDocument,
   applyMortgageDocumentAnalysis,
   createEmptyMortgage,
-  getConfirmedMortgageImportFields,
-  getMortgageImportConfirmationFields,
-  getMortgageImportRequiredChecks,
-  initializeMortgageReviewFields,
-  isMortgageReviewFieldResolved,
   MortgageDocumentAnalysis,
   MortgageDocumentFieldStatus,
-  MortgageReviewedField,
 } from '../../../common/utils/mortgageDocuments';
 import {
   createAttachmentFromFile,
@@ -41,7 +35,19 @@ import {
 } from '../styles/dashboardTheme';
 import { getMortgageSelectorLabel, normalizeSelectedMortgageId } from './mortgageSelection';
 import { extractTextFromMortgagePdf } from '../utils/pdfTextExtraction';
-import { getNextMortgageReviewFieldId, saveMortgageReviewDraft, startMortgageReviewDraft, updateMortgageReviewDraft, updateOpenMortgageReviewGroups } from '../../../common/utils/mortgageReviewState';
+import {
+  getConfirmedMortgageImportFields,
+  getMortgageImportConfirmationFields,
+  getMortgageImportRequiredChecks,
+  getNextMortgageReviewFieldId,
+  initializeMortgageReviewFields,
+  isMortgageReviewFieldResolved,
+  MortgageReviewedField,
+  saveMortgageReviewDraft,
+  startMortgageReviewDraft,
+  updateMortgageReviewDraft,
+  updateOpenMortgageReviewGroups,
+} from '../../../common/utils/mortgageReviewState';
 
 interface MortgagesPageProps {
   properties: Property[];
@@ -56,7 +62,7 @@ const inputClass = `w-full ${appInputClass}`;
 const reviewFieldLabels: Partial<Record<ReviewField['field'], string>> = {
   propertyId: 'Inmueble vinculado', lenderName: 'Entidad prestamista', referenceNumber: 'Número de referencia',
   interestType: 'Tipo de interés', mortgageStartDate: 'Fecha de inicio', collateralAddress: 'Dirección de la garantía',
-  principalAmount: 'Capital del préstamo', currency: 'Moneda', termYears: 'Plazo', termMonths: 'Plazo',
+  principalAmount: 'Capital del préstamo', currency: 'Moneda', termYears: 'Plazo',
   totalPayments: 'Número de cuotas', repaymentFrequency: 'Frecuencia de pago', initialRate: 'Tipo inicial',
   initialRateMonths: 'Duración del tipo inicial', baseRate: 'Tipo posterior', initialMonthlyPayment: 'Cuota inicial',
   regularMonthlyPayment: 'Cuota posterior', valuationAmount: 'Valor de tasación', bonificationMax: 'Bonificación máxima',
@@ -107,7 +113,7 @@ const reviewGroups = [
   {
     id: 'economics',
     title: 'Importes y condiciones',
-    fields: ['principalAmount', 'currency', 'termYears', 'termMonths', 'totalPayments', 'repaymentFrequency', 'initialRate', 'initialRateMonths', 'baseRate', 'initialMonthlyPayment', 'regularMonthlyPayment', 'valuationAmount'],
+    fields: ['principalAmount', 'currency', 'termYears', 'totalPayments', 'repaymentFrequency', 'initialRate', 'initialRateMonths', 'baseRate', 'initialMonthlyPayment', 'regularMonthlyPayment', 'valuationAmount'],
   },
   {
     id: 'fees',
@@ -165,7 +171,7 @@ const MortgageImportReviewModal: React.FC<{
   ].filter((item): item is string => Boolean(item));
   const requiredFieldKeys = new Set([
     'propertyId', 'lenderName', 'principalAmount', 'interestType',
-    'termYears', 'termMonths', 'totalPayments', 'initialMonthlyPayment', 'regularMonthlyPayment',
+    'termYears', 'totalPayments', 'initialMonthlyPayment', 'regularMonthlyPayment',
   ]);
   const attentionQuestions = fields
     .filter((field) =>
@@ -181,12 +187,12 @@ const MortgageImportReviewModal: React.FC<{
   const attentionFields = fields.filter((field) =>
     field.field !== 'propertyId' &&
     field.field !== 'mortgageStartDate' &&
-    (!(field.field === 'termYears' || field.field === 'termMonths' || field.field === 'totalPayments') || !hasResolvedTerm) &&
+    (!(field.field === 'termYears' || field.field === 'totalPayments') || !hasResolvedTerm) &&
     (field.field === 'initialRateMonths' || field.field === 'initialMonthlyPayment' || field.status === 'missing' || field.status === 'needs_user_confirmation' ||
       (field.status === 'found_low_confidence' && !isResolved(field)))
   );
   const termYears = getField('termYears')?.normalizedValue;
-  const paymentCount = getField('totalPayments')?.normalizedValue ?? getField('termMonths')?.normalizedValue;
+  const paymentCount = getField('totalPayments')?.normalizedValue;
   const termSummary = typeof termYears === 'number'
     ? `${new Intl.NumberFormat('es-ES', { maximumFractionDigits: 0 }).format(termYears)} años${typeof paymentCount === 'number' ? ` · ${new Intl.NumberFormat('es-ES').format(paymentCount)} cuotas mensuales` : ''}`
     : typeof paymentCount === 'number'
@@ -286,7 +292,6 @@ const MortgageImportReviewModal: React.FC<{
     const isNumeric = [
       'principalAmount',
       'termYears',
-      'termMonths',
       'totalPayments',
       'initialRate',
       'initialRateMonths',

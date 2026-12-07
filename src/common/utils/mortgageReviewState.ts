@@ -1,3 +1,49 @@
+import type { MortgageDocumentExtractedField } from './mortgageDocuments';
+
+export type MortgageReviewedField = MortgageDocumentExtractedField & { approved: boolean };
+
+export const isMortgageReviewFieldResolved = (field?: MortgageReviewedField) => Boolean(
+  field &&
+  field.approved &&
+  field.status !== 'missing' &&
+  field.status !== 'needs_user_confirmation' &&
+  field.normalizedValue !== null &&
+  field.value !== 'Missing from document' &&
+  field.value !== 'Needs confirmation'
+);
+
+export const initializeMortgageReviewFields = (fields: MortgageDocumentExtractedField[]): MortgageReviewedField[] =>
+  fields.map((field) => ({
+    ...field,
+    approved: field.status === 'found_high_confidence',
+  }));
+
+export const getMortgageImportRequiredChecks = (fields: MortgageReviewedField[]) => {
+  const getField = (key: MortgageDocumentExtractedField['field']) => fields.find((field) => field.field === key);
+  const hasResolvedTerm = isMortgageReviewFieldResolved(getField('termYears')) ||
+    isMortgageReviewFieldResolved(getField('totalPayments'));
+  const hasResolvedPayment = isMortgageReviewFieldResolved(getField('initialMonthlyPayment')) ||
+    isMortgageReviewFieldResolved(getField('regularMonthlyPayment'));
+  return [
+    { label: 'Linked property', resolved: isMortgageReviewFieldResolved(getField('propertyId')) },
+    { label: 'Lender name', resolved: isMortgageReviewFieldResolved(getField('lenderName')) },
+    { label: 'Principal amount', resolved: isMortgageReviewFieldResolved(getField('principalAmount')) },
+    { label: 'Mortgage type', resolved: isMortgageReviewFieldResolved(getField('interestType')) },
+    { label: 'Term or total payments', resolved: hasResolvedTerm },
+    { label: 'Monthly payment or payment schedule', resolved: hasResolvedPayment },
+  ];
+};
+
+export const getConfirmedMortgageImportFields = (fields: MortgageReviewedField[]): MortgageDocumentExtractedField[] =>
+  fields
+    .filter((field) => isMortgageReviewFieldResolved(field))
+    .map(({ approved: _approved, ...field }) => field);
+
+export const getMortgageImportConfirmationFields = (fields: MortgageReviewedField[]): string[] =>
+  fields
+    .filter((field) => field.status === 'needs_user_confirmation' || (field.status === 'found_low_confidence' && !isMortgageReviewFieldResolved(field)))
+    .map((field) => field.label);
+
 export const updateOpenMortgageReviewGroups = (
   currentGroupIds: string[],
   groupId: string,
